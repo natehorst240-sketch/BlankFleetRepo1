@@ -100,6 +100,29 @@ this app three ways:
 See [`handwriting/README.md`](handwriting/README.md) for build, training, and
 packaging (int8 quantization, embedded model, cross-compile, USB).
 
+### Per-type requirement library & aircraft onboarding
+
+Maintenance requirements are built **once per aircraft type** and reused on
+every tail of that type, so adding a new aircraft is a review, not a rebuild:
+
+- **Type libraries:** scheduled inspections (MM Ch 4/5 uploads) file into a
+  model's library; every tail linked to that type inherits them.
+- **Onboard Aircraft page:** links a tail to its type, then builds the tail's
+  stored requirement list by running applicability (serial ranges, equipment
+  conditions) against the tail's actual configuration. Every verdict —
+  applies / not applicable / review — is stored per tail with its reason, and
+  a human-confirmed decision is never overwritten by an automatic re-run.
+- **Hardcard cross-referencing:** upload the tail's hardcards / equipment
+  list; confirmed items (with part numbers and the source card as reference)
+  are what optional-equipment-conditional inspections match against.
+- **337 ICAs:** upload the tail's Form 337s; the *Instructions for Continued
+  Airworthiness* section is parsed into recurring inspection requirements
+  filed against that specific tail with the 337 as the reference
+  (`form337_parser.py` — deterministic, reviewed before saving).
+
+The schema migrates existing `records.db` files in place (`database.init_db`
+adds the new tables/columns on first run).
+
 ### Architecture note: how much actually needs the LLM?
 
 Most of the pipeline is a deterministic Python engine — OCR (PaddleOCR), PDF
