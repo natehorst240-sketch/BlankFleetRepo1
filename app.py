@@ -6,6 +6,7 @@ Sprint 2: ingestion + OCR for scanned records, AD/ASB/ICA requirement PDFs,
 """
 
 import hashlib
+import os
 import uuid
 from pathlib import Path
 
@@ -837,6 +838,17 @@ def page_read_handwriting() -> None:
         return
     st.success(message)
 
+    # Where corrections accumulate as labelled glyphs, and the model that gets
+    # fine-tuned on them. Once a personalized model exists, reads use it (an
+    # explicit HANDWRITING_MODEL set by the operator still wins).
+    corpus_dir = UPLOADS_DIR / "handwriting_corpus"
+    adapted_model = corpus_dir / "adapted.gob"
+    if adapted_model.is_file() and not os.environ.get("HANDWRITING_MODEL"):
+        os.environ["HANDWRITING_MODEL"] = str(adapted_model)
+    if os.environ.get("HANDWRITING_MODEL") == str(adapted_model):
+        st.caption("🧠 Reading with the personalized model learned from your "
+                   "corrections. It keeps improving each time you teach it.")
+
     c1, c2 = st.columns(2)
     multiline = c1.checkbox(
         "Multi-line page", value=True,
@@ -902,7 +914,7 @@ def page_read_handwriting() -> None:
         value=result.get("text", ""), height=160,
         key=f"hw_corrected_{file_key}")
 
-    a1, a2 = st.columns(2)
+    a1, a2, a3 = st.columns(3)
     if a1.button("✅ Accept transcription", type="primary"):
         out_path = OUTPUT_DIR / "handwriting" / (Path(uploaded.name).stem + ".txt")
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -911,8 +923,37 @@ def page_read_handwriting() -> None:
         st.download_button("Download .txt", corrected,
                            file_name=out_path.name, mime="text/plain")
 
+    # One click turns the verified text into labelled glyphs and fine-tunes the
+    # model on every correction made so far — the recognizer learns this
+    # operator's hand a little more with each sign-off it gets wrong.
+    if a2.button("🧠 Teach recognizer this correction"):
+        corpus_dir.mkdir(parents=True, exist_ok=True)
+        with st.spinner("Learning from your correction…"):
+            try:
+                res = handwriting_ocr.learn_from_correction(
+                    str(path), corrected, str(corpus_dir),
+                    multiline=multiline, model_out=str(adapted_model))
+            except handwriting_ocr.HandwritingOCRError as exc:
+                st.error(f"Could not learn from correction: {exc}")
+            else:
+                os.environ["HANDWRITING_MODEL"] = str(adapted_model)
+                st.success(
+                    f"Learned {res.get('labeled', 0)} character(s) from your "
+                    f"correction; model retrained on all "
+                    f"{res.get('corpus_size', 0)} example(s) collected so far "
+                    f"(corpus accuracy "
+                    f"{res.get('corpus_accuracy', 0.0):.0%}). Future reads "
+                    "use the improved model automatically.")
+                if res.get("lines_skipped"):
+                    st.info(
+                        f"{res['lines_skipped']} line(s) couldn't be matched "
+                        "character-for-character against your text (sloppy "
+                        "strokes sometimes merge or split under segmentation) "
+                        "and were skipped rather than guessed. Use *Save "
+                        "flagged glyphs* below to label those by hand.")
+
     # Capture the uncertain glyphs so corrections become training data.
-    if flagged and a2.button("📁 Save flagged glyphs for retraining"):
+    if flagged and a3.button("📁 Save flagged glyphs for retraining"):
         review_dir = UPLOADS_DIR / "handwriting_review" / Path(uploaded.name).stem
         try:
             n = handwriting_ocr.export_uncertain_glyphs(

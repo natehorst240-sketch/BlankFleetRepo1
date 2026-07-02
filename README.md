@@ -88,8 +88,13 @@ this app three ways:
 - **Pipeline:** set `HANDWRITING_OCR=1` and `ocr.ocr_image` routes handwriting
   through the Go engine (via `handwriting_ocr.py`), falling back to PaddleOCR on
   any error.
-- **Your own data:** `export-glyphs` + `train -dir` (and `Dockerfile.train`) let
-  you train the model on your real logs before publishing — see
+- **Your own data:** the **Teach recognizer** button turns every human-corrected
+  transcription into labelled training data and fine-tunes the model on the spot
+  (`handwriting learn`), so it keeps getting better at each operator's sloppy
+  sign-offs the more it sees. Training-time augmentation (`-augment`) covers the
+  slant/stretch/pen-weight variation of rushed writing, and the manual
+  `export-glyphs` + `train -dir` flow (and `Dockerfile.train`) still exists for
+  lines that can't be auto-aligned — see
   [`handwriting/TRAINING.md`](handwriting/TRAINING.md).
 
 See [`handwriting/README.md`](handwriting/README.md) for build, training, and

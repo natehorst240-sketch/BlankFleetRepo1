@@ -31,19 +31,27 @@ tutorial, but generalised for real handwriting recognition:
 
 ```
 nn/         feed-forward network: matrices, forward/backprop, training
-data/       MNIST / EMNIST IDX dataset loader (handles .gz transparently)
+data/       MNIST / EMNIST IDX dataset loader (handles .gz transparently),
+            glyph-folder loader, sloppy-writing augmentation (rotate/shear/
+            stretch/stroke-weight)
 imageprep/  scan → MNIST-style 28×28 normalised vector (grayscale, crop,
             scale-to-20px, centre-of-mass centring)
 segment/    split a line image into per-character glyphs (projection profile)
 model/      gob save/load, int8 quantization, label alphabet (digits / letters)
-cmd/handwriting/  CLI: train · eval · quantize · export-glyphs · predict · read
+cmd/handwriting/  CLI: train (+ -resume fine-tune, -augment) · eval · quantize ·
+            export-glyphs · learn · predict · read
 Makefile    build · test · model-mnist/emnist · embed · cross-compile · USB · docker-train
 ```
 
 To train on **your own** handwritten logs (the way to real accuracy), see
-[`TRAINING.md`](TRAINING.md): `export-glyphs` cuts real scans into labelled
-glyphs, `train -dir` learns from the folders you sort them into, and
-`Dockerfile.train` does it all without a Go toolchain.
+[`TRAINING.md`](TRAINING.md). The fast path is `learn`: give it a scan plus the
+human-corrected text and it auto-labels every glyph and fine-tunes the model on
+the spot — the recognizer improves with each correction, which is how the app's
+*Teach recognizer* button works. The manual path still exists: `export-glyphs`
+cuts real scans into labelled glyphs, `train -dir` learns from the folders you
+sort them into (add `-resume` to fine-tune instead of restart, `-augment N` for
+robustness to sloppy strokes), and `Dockerfile.train` does it all without a Go
+toolchain.
 
 ## Build
 

@@ -14,6 +14,74 @@ own** scans before publishing. This is a human-in-the-loop loop:
 Everything runs locally. Use the Go binary directly, or the training container
 (`Dockerfile.train`) if you'd rather not install Go.
 
+## The fast loop: `learn` from corrections (no manual sorting)
+
+When a human has already corrected a transcription — exactly what the app's
+**Read Handwritten Log** page collects — the whole loop above collapses into
+one command:
+
+```bash
+handwriting learn -image signoff.png -truth "RTS W.SMITH A&P 3712345" \
+    -corpus corpus/ -update mylogs.gob
+```
+
+`learn` re-segments the image, pairs each segmented glyph with the matching
+character of the corrected text, and files every glyph into `corpus/<char>/`
+automatically. With `-update` it then **fine-tunes** the current model on the
+whole accumulated corpus (gentle learning rate, each glyph augmented with
+distorted copies) and saves the result — so the recognizer measurably improves
+with every correction it is given. The app's *Teach recognizer this correction*
+button is exactly this command; corrections accumulate in
+`uploads/handwriting_corpus/` and reads automatically switch to the fine-tuned
+`adapted.gob` once it exists.
+
+Two honesty rules built into `learn`:
+
+- a line whose segmented glyph count doesn't match the corrected text is
+  **skipped, not guessed at** (sloppy strokes sometimes merge or split under
+  segmentation; mislabelled data would make the model worse). Label those the
+  manual way below.
+- characters outside the model's alphabet are counted (`chars_unmapped`) and
+  skipped; a lowercase correction folds onto the uppercase class when the model
+  only has one case.
+
+Lowercase classes are stored as `a_lower/`, `b_lower/`, … so the corpus also
+works on case-insensitive filesystems (Windows, macOS).
+
+## Making the model robust to sloppy writing: `-augment`
+
+Both `train` and `learn` accept `-augment N`, which adds N randomly distorted
+copies of every training glyph — small rotations (±12°), slant/shear, per-axis
+stretch, and a thicker or thinner pen stroke. That is precisely the variation
+between a careful sign-off and a rushed one, so augmentation buys robustness to
+sloppiness without needing thousands of real examples. Validation always runs
+on the real, un-augmented glyphs.
+
+```bash
+handwriting train -dir labeled/ -augment 8 -epochs 40 -out mylogs.gob
+```
+
+## Fine-tuning instead of retraining: `train -resume`
+
+`train -resume <model.gob|embedded>` continues training an existing model on
+new data instead of starting from scratch — the labels of your `-dir` folders
+are mapped onto the model's existing alphabet, and the learning rate defaults
+to a gentle 0.01 so new examples nudge the weights without bulldozing what the
+model already knows:
+
+```bash
+handwriting train -resume embedded -dir labeled/ -augment 6 -epochs 10 -out mylogs.gob
+```
+
+Fine-tuning always trains on the **whole** corpus you point it at, not just the
+newest glyphs — that replay is what stops the network forgetting last month's
+corrections while absorbing this week's. Keep every labelled glyph in one
+growing folder tree and re-run against all of it. If you ever notice regression
+on characters you rarely correct, mix some public-dataset glyphs (EMNIST) into
+the corpus folders as ballast.
+
+## The manual loop (for lines `learn` can't align)
+
 ## 1. Export glyphs from real scans
 
 Point the recognizer at scanned pages; it segments each into individual

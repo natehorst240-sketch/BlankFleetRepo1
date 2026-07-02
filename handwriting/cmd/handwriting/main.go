@@ -53,6 +53,8 @@ func main() {
 		err = cmdQuantize(os.Args[2:])
 	case "export-glyphs":
 		err = cmdExportGlyphs(os.Args[2:])
+	case "learn":
+		err = cmdLearn(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -72,11 +74,14 @@ func usage() {
 
 usage:
   handwriting train    -images F -labels F -out model.gob [options]
+  handwriting train    -dir labeled/ -resume model.gob -out model.gob   (fine-tune)
   handwriting eval     -model model.gob -images F -labels F
   handwriting quantize -in model.gob -out model.q8.gob
   handwriting predict  [-model model.gob] -image glyph.png
   handwriting read     [-model model.gob] -image line.png
   handwriting export-glyphs -image page.png -out dir/   (label your own logs)
+  handwriting learn    -image line.png -truth "N123AB" -corpus dir/ [-update m.gob]
+                       (turn a human correction into training data + fine-tune)
 
 -model is optional when a default model is embedded in the binary.
 run "handwriting <subcommand> -h" for the full flag list.
@@ -102,11 +107,39 @@ func cmdTrain(args []string) error {
 	emnist := fs.Bool("emnist", false, "EMNIST letters split (transpose + 1-indexed labels)")
 	transpose := fs.Bool("transpose", false, "transpose images (all EMNIST splits store them rotated)")
 	normalize := fs.Bool("normalize", true, "re-normalize IDX glyphs through imageprep so training matches inference framing")
+	augment := fs.Int("augment", 0, "add N randomly distorted copies of every training glyph (rotation/shear/scale/stroke-weight) — teaches the model sloppy variants of each character")
+	resume := fs.String("resume", "", "fine-tune an existing model instead of training from scratch: a .gob path, or \"embedded\" for the model baked into this binary")
 	seed := fs.Int64("seed", 1, "random seed")
 	fs.Parse(args)
 
 	if *dir == "" && (*images == "" || *labels == "") {
 		return fmt.Errorf("train: provide -dir, or both -images and -labels")
+	}
+
+	// When fine-tuning, learn gently by default so a small correction batch
+	// nudges the existing weights instead of bulldozing them. An explicit -lr
+	// always wins.
+	lrSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "lr" {
+			lrSet = true
+		}
+	})
+
+	var base *model.Model
+	if *resume != "" {
+		var err error
+		if *resume == "embedded" {
+			base, err = resolveModel("")
+		} else {
+			base, err = model.Load(*resume)
+		}
+		if err != nil {
+			return fmt.Errorf("train: cannot load -resume model: %w", err)
+		}
+		if !lrSet {
+			*lr = 0.01
+		}
 	}
 
 	labelSet, numClasses, transformLabel := alphabetSpec(*alphabet)
@@ -152,25 +185,51 @@ func cmdTrain(args []string) error {
 		}
 	}
 
+	// Fine-tuning keeps the loaded network and its alphabet; the new data's
+	// labels are remapped onto the model's existing class indices.
+	if base != nil {
+		if *dir != "" {
+			if err := remapToModel(ds, labelSet, base); err != nil {
+				return fmt.Errorf("train -resume: %w", err)
+			}
+		} else if numClasses != len(base.Labels) {
+			return fmt.Errorf("train -resume: dataset has %d classes but the model has %d (%v)",
+				numClasses, len(base.Labels), base.Labels)
+		}
+		labelSet = base.Labels
+		numClasses = len(base.Labels)
+	}
+
 	rng := rand.New(rand.NewSource(*seed))
 	ds.Shuffle(rng)
 	ds = ds.Limit(*limit)
 	valSet, trainSet := ds.Split(*val)
-	fmt.Printf("samples: %d train, %d validation; %d classes\n",
-		len(trainSet.Samples), len(valSet.Samples), numClasses)
+	if *augment > 0 {
+		// Augment only the training split — validation must stay real glyphs,
+		// or the reported accuracy grades the model on its own homework.
+		trainSet.Augment(*augment, rng)
+		trainSet.Shuffle(rng)
+	}
+	fmt.Printf("samples: %d train (augment ×%d), %d validation; %d classes\n",
+		len(trainSet.Samples), *augment, len(valSet.Samples), numClasses)
 
-	layers := append([]int{ds.Rows * ds.Cols}, parseHidden(*hidden)...)
-	layers = append(layers, numClasses)
+	var net *nn.Network
+	if base != nil {
+		net = base.Net
+		fmt.Printf("resuming network: %v (lr %.4f)\n", net.Layers, *lr)
+	} else {
+		layers := append([]int{ds.Rows * ds.Cols}, parseHidden(*hidden)...)
+		layers = append(layers, numClasses)
+		net = nn.New(layers, rng)
+		fmt.Printf("network: %v\n", layers)
+	}
 
 	cfg := nn.DefaultConfig(numClasses)
-	cfg.Layers = layers
+	cfg.Layers = net.Layers
 	cfg.Epochs = *epochs
 	cfg.BatchSize = *batch
 	cfg.LearningRate = *lr
 	cfg.Seed = *seed
-
-	net := nn.New(layers, rng)
-	fmt.Printf("network: %v\n", layers)
 
 	valInputs, valLabels := valSet.Inputs(), valSet.Labels()
 	err = net.Train(cfg, trainSet.Inputs(), trainSet.OneHot(numClasses), func(epoch int, loss float64) {
@@ -182,11 +241,46 @@ func cmdTrain(args []string) error {
 	}
 
 	acc := net.Evaluate(valInputs, valLabels)
+	if base != nil {
+		datasetName = base.Dataset + "+" + datasetName
+	}
 	m := &model.Model{Net: net, Labels: labelSet, Dataset: datasetName, Accuracy: acc}
 	if err := m.Save(*out); err != nil {
 		return err
 	}
 	fmt.Printf("saved %s  (val-acc %.4f)\n", *out, acc)
+	return nil
+}
+
+// remapToModel rewrites a folder-trained dataset's label indices to the class
+// indices of an existing model, so fine-tuning trains the right output units.
+// A folder label absent from the model's alphabet falls back to its other case
+// (a correction of "n" can still teach an uppercase-only model's "N"); if
+// neither case exists the mismatch is a hard error — silently dropping a class
+// the user labelled would hide their work.
+func remapToModel(ds *data.Dataset, dirLabels []string, m *model.Model) error {
+	classOf := make(map[string]int, len(m.Labels))
+	for i, l := range m.Labels {
+		classOf[l] = i
+	}
+	mapped := make([]int, len(dirLabels))
+	for i, l := range dirLabels {
+		idx, ok := classOf[l]
+		if !ok {
+			if alt, ok2 := classOf[strings.ToUpper(l)]; ok2 {
+				idx, ok = alt, true
+			} else if alt, ok2 := classOf[strings.ToLower(l)]; ok2 {
+				idx, ok = alt, true
+			}
+		}
+		if !ok {
+			return fmt.Errorf("class %q is not in the model's alphabet %v", l, m.Labels)
+		}
+		mapped[i] = idx
+	}
+	for i := range ds.Samples {
+		ds.Samples[i].Label = mapped[ds.Samples[i].Label]
+	}
 	return nil
 }
 
