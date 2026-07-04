@@ -23,6 +23,7 @@ import form337_parser
 import form_detector
 import handwriting_ocr
 import inspection_parser
+import lexicon
 import ocr
 import pdf_parser
 import pdf_writer
@@ -1223,12 +1224,23 @@ def page_read_handwriting() -> None:
         st.subheader("Items to decipher")
         st.dataframe(flagged, use_container_width=True, hide_index=True)
 
-    # Human correction: pre-fill with best-guess text (not the '·' version) so
-    # the reviewer only has to fix the flagged spots, then accept.
+    # Second brain: snap tokens onto what the database already knows (fleet
+    # tails, hardcard part numbers, doc numbers, remembered fixes) so the
+    # reviewer starts from the smartest available guess, not the raw read.
+    raw_text = result.get("text", "")
+    smart_text, smart_changes = lexicon.suggest(raw_text)
+    if smart_changes:
+        st.info("🧩 Recognized from memory: " + " · ".join(
+            f"`{c['from']}` → `{c['to']}`" for c in smart_changes[:12]) +
+            (" …" if len(smart_changes) > 12 else "") +
+            " — applied below; edit anything that's wrong.")
+
+    # Human correction: pre-fill with the lexicon-corrected best guess (not
+    # the '·' version) so the reviewer only has to fix what's actually wrong.
     st.subheader("Correct & accept")
     corrected = st.text_area(
         "Edit the transcription, fixing any flagged characters:",
-        value=result.get("text", ""), height=160,
+        value=smart_text, height=160,
         key=f"hw_corrected_{file_key}")
 
     a1, a2, a3 = st.columns(3)
@@ -1236,7 +1248,11 @@ def page_read_handwriting() -> None:
         out_path = OUTPUT_DIR / "handwriting" / (Path(uploaded.name).stem + ".txt")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(corrected, encoding="utf-8")
-        st.success(f"Saved reviewed transcription to `{out_path}`.")
+        # Token-level memory: whatever the human fixed relative to the raw
+        # read is remembered and auto-suggested on every future scan.
+        learned = lexicon.learn(raw_text, corrected)
+        st.success(f"Saved reviewed transcription to `{out_path}`."
+                   + (f" Remembered {learned} correction(s)." if learned else ""))
         st.download_button("Download .txt", corrected,
                            file_name=out_path.name, mime="text/plain")
 
@@ -1253,6 +1269,7 @@ def page_read_handwriting() -> None:
             except handwriting_ocr.HandwritingOCRError as exc:
                 st.error(f"Could not learn from correction: {exc}")
             else:
+                lexicon.learn(raw_text, corrected)  # token memory too
                 os.environ["HANDWRITING_MODEL"] = str(adapted_model)
                 st.success(
                     f"Learned {res.get('labeled', 0)} character(s) from your "

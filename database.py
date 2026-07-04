@@ -122,6 +122,18 @@ CREATE TABLE IF NOT EXISTS equipment_items (
     FOREIGN KEY (aircraft_id) REFERENCES aircraft(id) ON DELETE CASCADE
 );
 
+-- Token-level OCR correction memory: every time a human fixes a transcription,
+-- the (raw -> corrected) token pairs are remembered here, so the same misread
+-- is auto-suggested (and eventually auto-fixed) the next time it appears.
+CREATE TABLE IF NOT EXISTS ocr_corrections (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    raw         TEXT NOT NULL,       -- what the recognizer read
+    corrected   TEXT NOT NULL,       -- what the human said it actually is
+    count       INTEGER DEFAULT 1,   -- how many times this fix has been made
+    updated_at  TEXT DEFAULT (datetime('now')),
+    UNIQUE (raw, corrected)
+);
+
 -- The stored per-tail decision for each library requirement: applies / not
 -- applicable / review, with the reason and whether a human confirmed it.
 -- This is what turns onboarding a new tail into reviewing exceptions instead
@@ -174,7 +186,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_equipment_dedup ON equipment_items (
 # below safe from SQL injection even though all current callers pass literals.
 VALID_TABLES = frozenset({
     "documents", "pages", "requirements", "veryon_tasks", "compliance",
-    "aircraft", "aircraft_types", "equipment_items", "tail_requirements"})
+    "aircraft", "aircraft_types", "equipment_items", "tail_requirements",
+    "ocr_corrections"})
 
 
 def _check_table(table: str) -> str:
@@ -453,6 +466,27 @@ def set_tail_requirement(aircraft_id: int, requirement_id: int,
             "WHERE NOT (tail_requirements.decided_by = 'human' "
             "           AND excluded.decided_by = 'auto')",
             (aircraft_id, requirement_id, applicability, reason, decided_by))
+
+
+def record_ocr_correction(raw: str, corrected: str,
+                          db_path: Path = DB_PATH) -> None:
+    """Remember one token-level fix a human made to an OCR reading."""
+    with get_connection(db_path) as conn:
+        conn.execute(
+            "INSERT INTO ocr_corrections (raw, corrected) VALUES (?, ?) "
+            "ON CONFLICT(raw, corrected) DO UPDATE SET "
+            "count = count + 1, updated_at = datetime('now')",
+            (raw, corrected))
+
+
+def ocr_correction_map(db_path: Path = DB_PATH) -> dict:
+    """raw token -> most-frequently-chosen correction (ties: most recent)."""
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT raw, corrected FROM ocr_corrections "
+            "ORDER BY count ASC, updated_at ASC").fetchall()
+    # Later rows have higher count/recency, so the final write per raw wins.
+    return {r["raw"]: r["corrected"] for r in rows}
 
 
 def tail_requirement_report(aircraft_id: int,
