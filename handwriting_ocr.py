@@ -115,6 +115,12 @@ def _run_read(image_path: str, multiline: bool, min_conf: float) -> dict:
     model = os.environ.get(_ENV_MODEL)
     if model:
         cmd += ["-model", model]
+    # A trained CRNN line model (see `handwriting seq-train`) reads each line
+    # whole — the path for connected/cursive writing that per-character
+    # segmentation can't split.
+    seq_model = os.environ.get("HANDWRITING_SEQMODEL")
+    if seq_model:
+        cmd += ["-seqmodel", seq_model]
 
     try:
         proc = subprocess.run(

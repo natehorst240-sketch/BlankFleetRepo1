@@ -30,16 +30,23 @@ tutorial, but generalised for real handwriting recognition:
 ## Layout
 
 ```
-nn/         feed-forward network: matrices, forward/backprop, training
+nn/         feed-forward network AND a small CNN (conv3×3/maxpool with
+            hand-written backprop, gradient-check tested): matrices,
+            forward/backprop, training
+seqnn/      CRNN + CTC line recognizer: conv feature columns → bidirectional
+            RNN → CTC loss (log-space forward-backward, gradient-check
+            tested) — reads a whole line with NO per-character segmentation,
+            the engine for connected/cursive writing
 data/       MNIST / EMNIST IDX dataset loader (handles .gz transparently),
             glyph-folder loader, sloppy-writing augmentation (rotate/shear/
             stretch/stroke-weight)
 imageprep/  scan → MNIST-style 28×28 normalised vector (grayscale, crop,
-            scale-to-20px, centre-of-mass centring)
+            scale-to-20px, centre-of-mass centring); line normalisation for
+            the CRNN
 segment/    split a line image into per-character glyphs (projection profile)
 model/      gob save/load, int8 quantization, label alphabet (digits / letters)
-cmd/handwriting/  CLI: train (+ -resume fine-tune, -augment) · eval · quantize ·
-            export-glyphs · learn · predict · read
+cmd/handwriting/  CLI: train (+ -conv CNN, -resume fine-tune, -augment) · eval ·
+            quantize · export-glyphs · learn · seq-train · predict · read
 Makefile    build · test · model-mnist/emnist · embed · cross-compile · USB · docker-train
 ```
 
@@ -201,37 +208,28 @@ left behind on uninstall (`USB_README.txt` is the end-user instructions).
 > dependency is a separate effort already partly covered by the root project's
 > `build_portable.bat` lite bundle and `DISABLE_LLM=1` mode.
 
-## Scope and roadmap
+## The three engines
 
-This is an honest, working foundation, not a finished cursive-handwriting engine:
+1. **MLP glyph classifier** (default, embedded): fast, tiny, quantizable —
+   hand-printed block digits and capitals, exactly the style of most aviation
+   logbook / tech-log entries.
+2. **CNN glyph classifier** (`train -conv`): shared 3×3 filters see stroke
+   shape regardless of exact position — the raw-accuracy upgrade for sloppy
+   hand-printing. Same alphabet, same `read`/`learn` flow; not yet int8
+   quantizable (ship the float model).
+3. **CRNN + CTC line reader** (`seqnn`, `seq-train`, `read -seqmodel`): reads a
+   variable-width line in one shot with **no character segmentation**, which is
+   what connected/cursive writing needs. Train it on the line/truth pairs the
+   `learn` command banks automatically (`corpus/lines/`); the alphabet is taken
+   from your corrected texts, spaces included. BPTT with global-norm gradient
+   clipping; every gradient (conv, pooling, both RNN directions, CTC) is
+   verified against finite differences in the test suite.
 
-- **Works well today:** hand-*printed* block digits and capitals — exactly the
-  style of most aviation logbook / tech-log entries (tail numbers, dates, ATA
-  codes, part numbers, hours).
-- **Known limit:** the line reader segments on whitespace, so **connected /
-  cursive** writing where letters touch will mis-segment. The fix is a
-  segmentation-free sequence model — a CRNN (CNN feature extractor + RNN) trained
-  with **CTC loss** — which reads a variable-length line in one shot. The current
-  package boundaries (`imageprep` for input, `nn` for the model, a future
-  `seqnn` alongside it) are arranged so that can be added without disturbing the
-  CLI.
-
-  There are two ways to get there, and they compose cleanly with this code:
-
-  1. **Train a CRNN+CTC here in pure Go** — extends `nn` with conv layers and a
-     CTC loss. Most work, zero dependencies, fully self-hostable.
-  2. **Run a pretrained model with [onnx-go](https://github.com/oramasearch/onnx-go).**
-     Pragmatic shortcut: export an existing CRNN / TrOCR handwriting model to
-     ONNX and run inference in Go without re-implementing CTC. Trade-offs to
-     know going in — onnx-go is lightly maintained, supports a subset of ONNX
-     operators, and pulls in Gorgonia (so the "stdlib-only" property is lost for
-     that path). `imageprep` still does the front-end normalisation; only the
-     `nn.Network` call site swaps for an onnx-go session. Good for getting strong
-     accuracy fast; the from-scratch path above remains the dependency-free
-     option.
-- **Accuracy lever:** the MLP treats pixels independently. Adding a small
-  convolutional front-end in `nn` is the highest-value next step for raw glyph
-  accuracy.
+Practical guidance: run the glyph engine day-to-day, and once a few dozen
+corrected lines have accumulated, train a CRNN and set `HANDWRITING_SEQMODEL`
+so the app reads whole lines with it. Truly production-grade cursive accuracy
+still wants hundreds-to-thousands of lines — keep correcting, it keeps
+learning.
 
 ## Integration with the Python app
 

@@ -18,11 +18,45 @@ import (
 // network is reconstructed from the compact int8 payload at load time. This is
 // what lets a quantised model ship as a small blob embedded in the binary.
 type Model struct {
-	Net      *nn.Network
-	Labels   []string // Labels[class] -> printable glyph, e.g. "0".."9" or "A".."Z"
-	Dataset  string   // free-form provenance, e.g. "mnist" or "emnist-letters"
-	Accuracy float64  // held-out accuracy at save time (for reporting)
+	Net      *nn.Network // fully-connected classifier (nil if Conv is set)
+	Conv     *nn.ConvNet // convolutional classifier (nil if Net is set)
+	Labels   []string    // Labels[class] -> printable glyph, e.g. "0".."9" or "A".."Z"
+	Dataset  string      // free-form provenance, e.g. "mnist" or "emnist-letters"
+	Accuracy float64     // held-out accuracy at save time (for reporting)
 	Quant    *Quantization
+}
+
+// Classify dispatches to whichever network the model carries.
+func (m *Model) Classify(input []float64) (int, float64) {
+	if m.Conv != nil {
+		return m.Conv.Classify(input)
+	}
+	return m.Net.Classify(input)
+}
+
+// Predict returns the class-probability vector from the model's network.
+func (m *Model) Predict(input []float64) []float64 {
+	if m.Conv != nil {
+		return m.Conv.Predict(input)
+	}
+	return m.Net.Predict(input)
+}
+
+// Evaluate returns top-1 accuracy over a labelled set.
+func (m *Model) Evaluate(inputs [][]float64, labels []int) float64 {
+	if m.Conv != nil {
+		return m.Conv.Evaluate(inputs, labels)
+	}
+	return m.Net.Evaluate(inputs, labels)
+}
+
+// TrainNet continues training the model's network (fine-tuning path).
+func (m *Model) TrainNet(cfg nn.Config, inputs, targets [][]float64,
+	onEpoch func(int, float64)) error {
+	if m.Conv != nil {
+		return m.Conv.Train(cfg, inputs, targets, onEpoch)
+	}
+	return m.Net.Train(cfg, inputs, targets, onEpoch)
 }
 
 // DigitLabels returns "0".."9" for an MNIST model.

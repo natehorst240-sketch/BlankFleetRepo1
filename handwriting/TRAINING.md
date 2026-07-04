@@ -80,6 +80,34 @@ growing folder tree and re-run against all of it. If you ever notice regression
 on characters you rarely correct, mix some public-dataset glyphs (EMNIST) into
 the corpus folders as ballast.
 
+## Cursive / connected writing: train the CRNN line reader
+
+Every `learn` run also banks a **whole-line** training pair (image + your
+corrected text) under `corpus/lines/` — no alignment needed, so even the
+cursive lines the glyph engine skips become training data. Once a few dozen
+have accumulated:
+
+```bash
+handwriting seq-train -lines corpus/lines -epochs 60 -out seq.gob
+handwriting read -seqmodel seq.gob -image cursive_line.png
+```
+
+The CRNN (conv feature columns → bidirectional RNN → CTC) reads each line in
+one shot with no per-character segmentation. Its alphabet comes from your
+corrected texts (spaces included), `-resume seq.gob` fine-tunes an existing
+model as the corpus grows, and the app uses it when `HANDWRITING_SEQMODEL`
+points at the model file. Sequence models are data-hungry: expect usable
+results after hundreds of lines, not dozens — the printed number after
+training is fit-to-corpus, so judge it by read-time confidence on fresh scans.
+
+## Higher glyph accuracy: the CNN (`train -conv`)
+
+`train -conv` swaps the MLP for a small convolutional network (two conv/pool
+blocks + dense). Shared filters recognise a stroke shape wherever it sits in
+the cell, which is worth several accuracy points on sloppy hand-printing.
+All flags compose (`-augment`, `-resume`, `-dir`, IDX datasets); conv models
+can't be int8-quantized yet, so embed or ship the float `.gob`.
+
 ## The manual loop (for lines `learn` can't align)
 
 ## 1. Export glyphs from real scans

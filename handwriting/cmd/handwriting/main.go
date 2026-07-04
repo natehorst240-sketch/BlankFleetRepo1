@@ -32,6 +32,7 @@ import (
 	"github.com/natehorst240-sketch/ocrdocumentverify/handwriting/model"
 	"github.com/natehorst240-sketch/ocrdocumentverify/handwriting/nn"
 	"github.com/natehorst240-sketch/ocrdocumentverify/handwriting/segment"
+	"github.com/natehorst240-sketch/ocrdocumentverify/handwriting/seqnn"
 )
 
 func main() {
@@ -55,6 +56,8 @@ func main() {
 		err = cmdExportGlyphs(os.Args[2:])
 	case "learn":
 		err = cmdLearn(os.Args[2:])
+	case "seq-train":
+		err = cmdSeqTrain(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -82,6 +85,9 @@ usage:
   handwriting export-glyphs -image page.png -out dir/   (label your own logs)
   handwriting learn    -image line.png -truth "N123AB" -corpus dir/ [-update m.gob]
                        (turn a human correction into training data + fine-tune)
+  handwriting seq-train -lines corpus/lines -out seq.gob
+                       (train the CRNN+CTC cursive line reader on learn's pairs)
+  handwriting read     -seqmodel seq.gob -image line.png   (segmentation-free read)
 
 -model is optional when a default model is embedded in the binary.
 run "handwriting <subcommand> -h" for the full flag list.
@@ -109,6 +115,7 @@ func cmdTrain(args []string) error {
 	normalize := fs.Bool("normalize", true, "re-normalize IDX glyphs through imageprep so training matches inference framing")
 	augment := fs.Int("augment", 0, "add N randomly distorted copies of every training glyph (rotation/shear/scale/stroke-weight) — teaches the model sloppy variants of each character")
 	resume := fs.String("resume", "", "fine-tune an existing model instead of training from scratch: a .gob path, or \"embedded\" for the model baked into this binary")
+	conv := fs.Bool("conv", false, "train a convolutional network (8+16 channel CNN) instead of the MLP — higher glyph accuracy, especially on sloppy strokes; first -hidden value sets the dense layer")
 	seed := fs.Int64("seed", 1, "random seed")
 	fs.Parse(args)
 
@@ -213,38 +220,52 @@ func cmdTrain(args []string) error {
 	fmt.Printf("samples: %d train (augment ×%d), %d validation; %d classes\n",
 		len(trainSet.Samples), *augment, len(valSet.Samples), numClasses)
 
-	var net *nn.Network
-	if base != nil {
-		net = base.Net
-		fmt.Printf("resuming network: %v (lr %.4f)\n", net.Layers, *lr)
-	} else {
+	// The model being trained: resume whatever the base carries, or build a
+	// fresh MLP (default) / ConvNet (-conv, the sloppy-handwriting upgrade:
+	// shared 3×3 filters see stroke shape regardless of exact position).
+	m := &model.Model{Labels: labelSet, Dataset: datasetName}
+	switch {
+	case base != nil:
+		m.Net, m.Conv = base.Net, base.Conv
+		if m.Conv != nil {
+			fmt.Printf("resuming conv network (%d+%d channels, lr %.4f)\n",
+				m.Conv.C1, m.Conv.C2, *lr)
+		} else {
+			fmt.Printf("resuming network: %v (lr %.4f)\n", m.Net.Layers, *lr)
+		}
+	case *conv:
+		h := parseHidden(*hidden)
+		m.Conv = nn.NewConvNet(imageprep.Side, imageprep.Side, 8, 16, h[0],
+			numClasses, rng)
+		fmt.Printf("conv network: 8+16 channels, hidden %d, %d classes\n",
+			h[0], numClasses)
+	default:
 		layers := append([]int{ds.Rows * ds.Cols}, parseHidden(*hidden)...)
 		layers = append(layers, numClasses)
-		net = nn.New(layers, rng)
+		m.Net = nn.New(layers, rng)
 		fmt.Printf("network: %v\n", layers)
 	}
 
 	cfg := nn.DefaultConfig(numClasses)
-	cfg.Layers = net.Layers
 	cfg.Epochs = *epochs
 	cfg.BatchSize = *batch
 	cfg.LearningRate = *lr
 	cfg.Seed = *seed
 
 	valInputs, valLabels := valSet.Inputs(), valSet.Labels()
-	err = net.Train(cfg, trainSet.Inputs(), trainSet.OneHot(numClasses), func(epoch int, loss float64) {
-		acc := net.Evaluate(valInputs, valLabels)
+	err = m.TrainNet(cfg, trainSet.Inputs(), trainSet.OneHot(numClasses), func(epoch int, loss float64) {
+		acc := m.Evaluate(valInputs, valLabels)
 		fmt.Printf("epoch %3d/%d  loss %.4f  val-acc %.4f\n", epoch, cfg.Epochs, loss, acc)
 	})
 	if err != nil {
 		return err
 	}
 
-	acc := net.Evaluate(valInputs, valLabels)
+	acc := m.Evaluate(valInputs, valLabels)
 	if base != nil {
-		datasetName = base.Dataset + "+" + datasetName
+		m.Dataset = base.Dataset + "+" + datasetName
 	}
-	m := &model.Model{Net: net, Labels: labelSet, Dataset: datasetName, Accuracy: acc}
+	m.Accuracy = acc
 	if err := m.Save(*out); err != nil {
 		return err
 	}
@@ -314,7 +335,7 @@ func cmdEval(args []string) error {
 	if *normalize {
 		ds.Renormalize()
 	}
-	acc := m.Net.Evaluate(ds.Inputs(), ds.Labels())
+	acc := m.Evaluate(ds.Inputs(), ds.Labels())
 	fmt.Printf("model %s  dataset %s  test-acc %.4f over %d samples\n",
 		*modelPath, m.Dataset, acc, len(ds.Samples))
 	return nil
@@ -337,6 +358,10 @@ func cmdQuantize(args []string) error {
 	}
 	if m.Quantized() {
 		return fmt.Errorf("quantize: %s is already quantised", *in)
+	}
+	if m.Conv != nil {
+		return fmt.Errorf("quantize: conv models aren't supported yet (the " +
+			"int8 path covers the MLP); ship the float model instead")
 	}
 	m.Quantize()
 	if err := m.Save(*out); err != nil {
@@ -435,7 +460,7 @@ func cmdExportGlyphs(args []string) error {
 			}
 			guess := ""
 			if m != nil {
-				class, prob := m.Net.Classify(g.Pixels)
+				class, prob := m.Classify(g.Pixels)
 				if *maxConf > 0 && prob >= *maxConf {
 					continue // confident enough — skip; we only want the doubtful ones
 				}
@@ -490,7 +515,7 @@ func cmdPredict(args []string) error {
 	if err != nil {
 		return err
 	}
-	probs := m.Net.Predict(grid.Normalize())
+	probs := m.Predict(grid.Normalize())
 	for i, r := range ranked(probs, *topK) {
 		fmt.Printf("%d. %-2s  %.3f\n", i+1, m.Label(r.class), r.prob)
 	}
@@ -502,6 +527,7 @@ func cmdPredict(args []string) error {
 func cmdRead(args []string) error {
 	fs := flag.NewFlagSet("read", flag.ExitOnError)
 	modelPath := fs.String("model", "", "model path (optional if a model is embedded)")
+	seqModel := fs.String("seqmodel", "", "CRNN line model (from seq-train): reads each line whole, no per-character segmentation — use for connected/cursive writing")
 	imgPath := fs.String("image", "", "image (PNG/JPEG): one line, or a page with -multiline")
 	minConf := fs.Float64("minconf", 0.0, "mark glyphs below this confidence with '·'")
 	multiline := fs.Bool("multiline", false, "segment the image into multiple text lines first")
@@ -512,16 +538,34 @@ func cmdRead(args []string) error {
 	if *imgPath == "" {
 		return fmt.Errorf("read: -image is required")
 	}
-	m, err := resolveModel(*modelPath)
-	if err != nil {
-		return err
-	}
 	f, err := os.Open(*imgPath)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 	img, _, err := image.Decode(f)
+	if err != nil {
+		return err
+	}
+
+	// The CRNN path shares only line-banding with the glyph path: each band
+	// is read whole, so touching/cursive characters don't need cut points.
+	if *seqModel != "" {
+		sm, err := seqnn.Load(*seqModel)
+		if err != nil {
+			return err
+		}
+		result := transcribeSeq(sm, img, *multiline, *minConf)
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(result)
+		}
+		fmt.Println(result.Text)
+		return nil
+	}
+
+	m, err := resolveModel(*modelPath)
 	if err != nil {
 		return err
 	}
@@ -546,6 +590,61 @@ func cmdRead(args []string) error {
 	}
 	fmt.Println(result.Text)
 	return nil
+}
+
+// transcribeSeq reads each text line with the CRNN and assembles the same
+// readResult shape the glyph path produces, so the Python bridge and app
+// consume both engines identically. Emission x-spans are in the normalised
+// line grid's columns (approximate on the source scan).
+func transcribeSeq(sm *seqnn.Model, img image.Image, multiline bool, minConf float64) readResult {
+	grid := imageprep.FromImage(img)
+
+	type band struct {
+		g      *imageprep.Grid
+		y0, y1 int
+	}
+	var bands []band
+	if multiline {
+		for _, tl := range segment.Page(img, segment.DefaultPageParams()) {
+			bands = append(bands, band{grid.CropRows(tl.Y0, tl.Y1), tl.Y0, tl.Y1})
+		}
+	} else {
+		bands = []band{{grid, 0, grid.H - 1}}
+	}
+
+	var res readResult
+	var confSum float64
+	var confN int
+	for _, b := range bands {
+		line := b.g.NormalizeLineHeight(sm.Height)
+		text, ems := sm.Read(line.Data, line.W)
+		var sb strings.Builder
+		var lineGlyphs []readGlyph
+		for _, e := range ems {
+			ch := e.Char
+			confSum += e.Confidence
+			confN++
+			if e.Confidence < minConf && ch != " " {
+				ch = "·"
+			}
+			sb.WriteString(ch)
+			if e.Char != " " {
+				lineGlyphs = append(lineGlyphs, readGlyph{
+					Char: e.Char, Confidence: e.Confidence,
+					X0: e.X0, X1: e.X1,
+				})
+			}
+		}
+		_ = text // sb holds the min-conf-masked variant of text
+		res.Lines = append(res.Lines, sb.String())
+		res.Glyphs = append(res.Glyphs, lineGlyphs)
+		res.LineBounds = append(res.LineBounds, [2]int{b.y0, b.y1})
+	}
+	res.Text = strings.Join(res.Lines, "\n")
+	if confN > 0 {
+		res.MeanConfidence = confSum / float64(confN)
+	}
+	return res
 }
 
 // readGlyph is one recognised character with its confidence and source span.
@@ -578,7 +677,7 @@ func transcribe(m *model.Model, lines []segment.TextLine, minConf float64, verbo
 				sb.WriteByte(' ')
 				continue
 			}
-			class, prob := m.Net.Classify(g.Pixels)
+			class, prob := m.Classify(g.Pixels)
 			ch := m.Label(class)
 			confSum += prob
 			confN++

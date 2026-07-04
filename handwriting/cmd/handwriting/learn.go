@@ -115,6 +115,35 @@ func cmdLearn(args []string) error {
 		n = len(truthLines)
 	}
 	res.LinesSkipped = res.LinesTotal - n
+
+	// Every truth-paired line also becomes CRNN training data (corpus/lines/):
+	// a full line crop plus its text. Unlike the per-glyph corpus below, this
+	// needs no character alignment, so even cursive lines that defeat
+	// segmentation feed the sequence model (`seq-train -lines`).
+	if *multiline || len(lines) == 1 {
+		grid := imageprep.FromImage(img)
+		lineDir := filepath.Join(*corpus, "lines")
+		for li := 0; li < n; li++ {
+			crop := grid
+			if *multiline {
+				crop = grid.CropRows(lines[li].Y0, lines[li].Y1)
+			}
+			if err := os.MkdirAll(lineDir, 0o755); err != nil {
+				return err
+			}
+			stem := fmt.Sprintf("%s_%s_l%02d", base, tag, li)
+			if err := imageprep.SaveGridPNG(
+				filepath.Join(lineDir, stem+".png"), crop); err != nil {
+				return err
+			}
+			if err := os.WriteFile(filepath.Join(lineDir, stem+".gt.txt"),
+				[]byte(strings.TrimSpace(truthLines[li])+"\n"), 0o644); err != nil {
+				return err
+			}
+			res.LineSamples++
+		}
+	}
+
 	for li := 0; li < n; li++ {
 		glyphs := inkGlyphs(lines[li].Glyphs)
 		want := []rune(stripSpaces(truthLines[li]))
@@ -154,6 +183,7 @@ func cmdLearn(args []string) error {
 		}
 		if err := (&model.Model{
 			Net:      m.Net,
+			Conv:     m.Conv,
 			Labels:   m.Labels,
 			Dataset:  m.Dataset + "+learn",
 			Accuracy: acc,
@@ -189,6 +219,7 @@ type learnResult struct {
 	LinesTotal     int     `json:"lines_total"`
 	LinesAligned   int     `json:"lines_aligned"`
 	LinesSkipped   int     `json:"lines_skipped"`
+	LineSamples    int     `json:"line_samples"` // CRNN pairs saved to corpus/lines/
 	CharsUnmapped  int     `json:"chars_unmapped"`
 	Corpus         string  `json:"corpus"`
 	Retrained      bool    `json:"retrained"`
@@ -221,16 +252,15 @@ func fineTuneOnCorpus(m *model.Model, corpusDir string, epochs int, lr float64, 
 
 	numClasses := len(m.Labels)
 	cfg := nn.DefaultConfig(numClasses)
-	cfg.Layers = m.Net.Layers
 	cfg.Epochs = epochs
 	cfg.BatchSize = batch
 	cfg.LearningRate = lr
 	cfg.Seed = seed
 
-	if err := m.Net.Train(cfg, train.Inputs(), train.OneHot(numClasses), nil); err != nil {
+	if err := m.TrainNet(cfg, train.Inputs(), train.OneHot(numClasses), nil); err != nil {
 		return 0, 0, err
 	}
-	return m.Net.Evaluate(realInputs, realLabels), size, nil
+	return m.Evaluate(realInputs, realLabels), size, nil
 }
 
 // labelFor maps a corrected character onto the model's alphabet, falling back

@@ -40,9 +40,11 @@ func LoadImageDir(root string) (*Dataset, []string, error) {
 	}
 
 	// Collect class directories (sorted for a stable label ordering).
+	// "lines" is reserved: the learn command stores whole-line CRNN training
+	// pairs there (see seq-train), not per-character glyphs.
 	var classes []string
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() && e.Name() != "lines" {
 			classes = append(classes, e.Name())
 		}
 	}
