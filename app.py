@@ -417,6 +417,36 @@ def page_reconstruct() -> None:
                 file_name=out_pdf.name, mime="application/pdf")
 
 
+def _evidence_image(page) -> Path | None:
+    """Locate the on-disk image for a record page, for the QA evidence pane.
+
+    Plain image uploads are their own evidence; PDF uploads were rasterized
+    at OCR time to `<stem>_pageNNN.png` next to the stored PDF. If the
+    rasterized page is missing (e.g. uploads folder was moved), it is
+    re-rendered once from the stored PDF.
+    """
+    if page is None:
+        return None
+    docs = {d["id"]: dict(d) for d in database.fetch_all("documents")}
+    doc = docs.get(page["document_id"])
+    if not doc:
+        return None
+    stored = Path(doc["stored_path"])
+    if stored.suffix.lower() != ".pdf":
+        return stored if stored.exists() else None
+    candidate = stored.parent / f"{stored.stem}_page{page['page_number']:03d}.png"
+    if candidate.exists():
+        return candidate
+    if stored.exists():
+        try:
+            ocr.pdf_to_images(stored, stored.parent)
+        except Exception:
+            return None
+        if candidate.exists():
+            return candidate
+    return None
+
+
 def page_gap_analysis() -> None:
     st.title("📑 Compliance Gap Analysis")
     st.caption("Match records to requirements, compare against Veryon, and "
@@ -481,6 +511,74 @@ def page_gap_analysis() -> None:
 
         if report:
             st.dataframe(report, use_container_width=True)
+
+    # --- Evidence QA: see the source scan behind each interpretation --------
+    if summary:
+        st.subheader("1b · Evidence QA review")
+        st.caption("Pick a match and judge it against the actual scanned "
+                   "page. Verdicts are remembered: a confirmed match is "
+                   "pinned as complied, a rejected one is never proposed "
+                   "again.")
+        report_rows = [dict(r) for r in database.compliance_report()]
+        evidenced = [r for r in report_rows if r.get("page_id")]
+        if not evidenced:
+            st.info("No requirement is currently matched to a record page — "
+                    "run matching first.")
+        else:
+            feedback = database.match_feedback_map()
+            def _qa_label(r):
+                mark = {"confirmed": "✅", "rejected": "❌"}.get(
+                    feedback.get((r["requirement_id"], r["page_id"])), "•")
+                return (f"{mark} {r['doc_number'] or '(no ref)'} — "
+                        f"{(r['description'] or '')[:60]} "
+                        f"[{r['status']}, {r['confidence'] or 0:.0%}]")
+            pick = st.selectbox("Match to review", evidenced,
+                                format_func=_qa_label, key="qa_pick")
+            page = database.page_row(pick["page_id"])
+            left, right = st.columns([3, 2])
+            with left:
+                img = _evidence_image(page) if page else None
+                if img is not None:
+                    st.image(str(img),
+                             caption=f"{pick['record_source']} — page "
+                                     f"{pick['page_number']}",
+                             use_column_width=True)
+                else:
+                    st.warning("Source image not found on disk; showing the "
+                               "extracted text instead.")
+                if page is not None and st.toggle("Show extracted text",
+                                                  key="qa_text"):
+                    st.code(page["extracted_text"] or "(no text)",
+                            language=None)
+            with right:
+                st.markdown(
+                    f"**Requirement** `{pick['doc_number'] or '—'}` "
+                    f"({pick['req_type'] or '—'})\n\n"
+                    f"{pick['description'] or ''}\n\n"
+                    f"**Interval:** {pick['interval'] or '—'}\n\n"
+                    f"**Interpreted:** {pick['status']} at "
+                    f"{pick['confidence'] or 0:.0%}"
+                    + (f", date {pick['compliance_date']}"
+                       if pick['compliance_date'] else "")
+                    + (f", {pick['compliance_hours']} hrs"
+                       if pick['compliance_hours'] else "")
+                    + (f"\n\n*{pick['notes']}*" if pick['notes'] else ""))
+                verdict = feedback.get(
+                    (pick["requirement_id"], pick["page_id"]))
+                if verdict:
+                    st.caption(f"Current QA verdict: **{verdict}**")
+                b1, b2 = st.columns(2)
+                if b1.button("✅ Confirm match", key="qa_yes"):
+                    database.record_match_feedback(
+                        pick["requirement_id"], pick["page_id"], "confirmed")
+                    st.success("Confirmed — this pairing is pinned as "
+                               "complied on every future matching run.")
+                if b2.button("❌ Reject match", key="qa_no"):
+                    database.record_match_feedback(
+                        pick["requirement_id"], pick["page_id"], "rejected")
+                    st.success("Rejected — this pairing will never be "
+                               "proposed again. Re-run matching to pick the "
+                               "next-best candidate.")
 
     # --- US 4.2: compare against Veryon -------------------------------------
     st.subheader("2 · Compare against Veryon export")
@@ -1022,15 +1120,57 @@ def page_onboard_aircraft() -> None:
         reqs = database.requirements_for_aircraft(aircraft)
         profile = _profile_with_equipment(aircraft)
         verdicts = applicability.evaluate_all(reqs, profile)
+        # Fleet memory: what humans decided about these same requirements on
+        # sister ships of this type.
+        precedents = database.applicability_precedents(
+            aircraft["id"], aircraft.get("aircraft_type_id"))
+        adopted = 0
         for req in reqs:
             if req["tail_number"] == tail:
                 status, reason = (applicability.APPLIES,
                                   "tail-specific requirement")
             else:
                 status, reason = verdicts[req["id"]]
+            prec = precedents.get(req["id"], {})
+            if status == applicability.REVIEW and len(prec) == 1:
+                # Unanimous human precedent on sister ships. Adopting
+                # "applies" automatically is safe (worst case: an extra
+                # inspection); "not applicable" only ever becomes a
+                # suggestion — dropping a required inspection stays a human
+                # call (see the adopt button below).
+                verdict, n = next(iter(prec.items()))
+                if verdict == applicability.APPLIES:
+                    status = applicability.APPLIES
+                    reason = f"precedent: applies on {n} sister ship(s)"
+                    adopted += 1
+                elif verdict == applicability.NOT_APPLICABLE:
+                    reason = (f"precedent: not applicable on {n} sister "
+                              "ship(s) — confirm below")
             database.set_tail_requirement(
                 aircraft["id"], req["id"], status, reason, decided_by="auto")
-        st.success(f"Evaluated {len(reqs)} requirement(s) for {tail}.")
+        msg = f"Evaluated {len(reqs)} requirement(s) for {tail}."
+        if adopted:
+            msg += f" Adopted {adopted} 'applies' precedent(s) from the fleet."
+        st.success(msg)
+
+    # NA precedents are only ever suggestions; adopting them is an explicit,
+    # attributable human action.
+    na_precedents = [
+        r for r in database.tail_requirement_report(aircraft["id"])
+        if r["applicability"] == applicability.REVIEW
+        and "precedent: not applicable" in (r["reason"] or "")]
+    if na_precedents:
+        st.warning(f"{len(na_precedents)} requirement(s) were marked **not "
+                   "applicable** by a reviewer on sister ships of this type.")
+        if st.button("Adopt those not-applicable verdicts (recorded as your "
+                     "decision)"):
+            for r in na_precedents:
+                database.set_tail_requirement(
+                    aircraft["id"], r["requirement_id"],
+                    applicability.NOT_APPLICABLE,
+                    "adopted sister-ship precedent", decided_by="human")
+            st.success(f"Adopted {len(na_precedents)} precedent verdict(s).")
+            st.rerun()
 
     # --- 5 · Review the stored list ------------------------------------------
     report = [dict(r) for r in database.tail_requirement_report(aircraft["id"])]
@@ -1227,8 +1367,10 @@ def page_read_handwriting() -> None:
     # Second brain: snap tokens onto what the database already knows (fleet
     # tails, hardcard part numbers, doc numbers, remembered fixes) so the
     # reviewer starts from the smartest available guess, not the raw read.
-    raw_text = result.get("text", "")
-    smart_text, smart_changes = lexicon.suggest(raw_text)
+    # Per-glyph confidences steer the snapping: characters the net doubted
+    # bend easily, characters it was sure of resist.
+    raw_text = lexicon.unmask(result) or result.get("text", "")
+    smart_text, smart_changes = lexicon.suggest_result(result)
     if smart_changes:
         st.info("🧩 Recognized from memory: " + " · ".join(
             f"`{c['from']}` → `{c['to']}`" for c in smart_changes[:12]) +

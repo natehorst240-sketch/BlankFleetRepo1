@@ -117,16 +117,33 @@ def run_matching(db_path=database.DB_PATH, use_llm: bool | None = None) -> dict:
     requirements = database.fetch_all("requirements", db_path)
     pages = [p for p in database.fetch_all("pages", db_path)
              if (p["extracted_text"] or "").strip()]
+    pages_by_id = {p["id"]: p for p in pages}
+    # Human QA memory: verdicts from the evidence review permanently steer
+    # matching — confirmed pairs are pinned, rejected pairs never re-proposed.
+    feedback = database.match_feedback_map(db_path)
     database.clear_table("compliance", db_path)
 
     summary = {"complied": 0, "needs_review": 0, "outstanding": 0}
     for req in requirements:
+        confirmed_page = next(
+            (pages_by_id[pid] for (rid, pid), v in feedback.items()
+             if rid == req["id"] and v == "confirmed" and pid in pages_by_id),
+            None)
+        if confirmed_page is not None:
+            database.add_compliance(
+                req["id"], confirmed_page["id"], "complied", 1.0,
+                notes="human-confirmed match (QA review)", db_path=db_path)
+            summary["complied"] += 1
+            continue
+
         req_text = " ".join(filter(None, [
             req["doc_number"], req["description"], req["required_action"]]))
         candidates = prefilter(req_text, pages)
 
         best = None  # (page_row, result_dict)
         for score, page in candidates:
+            if feedback.get((req["id"], page["id"])) == "rejected":
+                continue  # a human already said this pairing is wrong
             if use_llm:
                 result = confirm_match(dict(req), page["extracted_text"])
             else:
@@ -193,6 +210,9 @@ def compare_to_veryon(db_path=database.DB_PATH,
                 "description": req["description"],
                 "veryon_task": best_task["task_code"],
                 "score": round(best_score, 2),
+                # Evidence refs so QA review can pull the source scan.
+                "record_source": req["record_source"],
+                "page_number": req["page_number"],
             })
         else:
             missing_in_veryon.append({

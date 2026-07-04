@@ -134,6 +134,21 @@ CREATE TABLE IF NOT EXISTS ocr_corrections (
     UNIQUE (raw, corrected)
 );
 
+-- Human QA verdicts on requirement<->record matches. run_matching() honors
+-- these: a confirmed pair is pinned as complied, a rejected pair is never
+-- proposed again — so every QA review permanently improves future matching.
+CREATE TABLE IF NOT EXISTS match_feedback (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    requirement_id INTEGER NOT NULL,
+    page_id        INTEGER NOT NULL,
+    verdict        TEXT NOT NULL,     -- confirmed | rejected
+    notes          TEXT,
+    created_at     TEXT DEFAULT (datetime('now')),
+    UNIQUE (requirement_id, page_id),
+    FOREIGN KEY (requirement_id) REFERENCES requirements(id) ON DELETE CASCADE,
+    FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE
+);
+
 -- The stored per-tail decision for each library requirement: applies / not
 -- applicable / review, with the reason and whether a human confirmed it.
 -- This is what turns onboarding a new tail into reviewing exceptions instead
@@ -187,7 +202,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_equipment_dedup ON equipment_items (
 VALID_TABLES = frozenset({
     "documents", "pages", "requirements", "veryon_tasks", "compliance",
     "aircraft", "aircraft_types", "equipment_items", "tail_requirements",
-    "ocr_corrections"})
+    "ocr_corrections", "match_feedback"})
 
 
 def _check_table(table: str) -> str:
@@ -468,6 +483,38 @@ def set_tail_requirement(aircraft_id: int, requirement_id: int,
             (aircraft_id, requirement_id, applicability, reason, decided_by))
 
 
+def record_match_feedback(requirement_id: int, page_id: int, verdict: str,
+                          notes: str | None = None,
+                          db_path: Path = DB_PATH) -> None:
+    """Store one human QA verdict on a requirement<->record-page match."""
+    if verdict not in ("confirmed", "rejected"):
+        raise ValueError(f"verdict must be confirmed|rejected, got {verdict!r}")
+    with get_connection(db_path) as conn:
+        conn.execute(
+            "INSERT INTO match_feedback (requirement_id, page_id, verdict, "
+            "notes) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(requirement_id, page_id) DO UPDATE SET "
+            "verdict=excluded.verdict, notes=excluded.notes, "
+            "created_at=datetime('now')",
+            (requirement_id, page_id, verdict, notes))
+
+
+def match_feedback_map(db_path: Path = DB_PATH) -> dict:
+    """(requirement_id, page_id) -> 'confirmed' | 'rejected'."""
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT requirement_id, page_id, verdict FROM match_feedback"
+        ).fetchall()
+    return {(r["requirement_id"], r["page_id"]): r["verdict"] for r in rows}
+
+
+def page_row(page_id: int, db_path: Path = DB_PATH) -> sqlite3.Row | None:
+    """Fetch one record page (for the evidence viewer)."""
+    with get_connection(db_path) as conn:
+        return conn.execute(
+            "SELECT * FROM pages WHERE id = ?", (page_id,)).fetchone()
+
+
 def record_ocr_correction(raw: str, corrected: str,
                           db_path: Path = DB_PATH) -> None:
     """Remember one token-level fix a human made to an OCR reading."""
@@ -487,6 +534,32 @@ def ocr_correction_map(db_path: Path = DB_PATH) -> dict:
             "ORDER BY count ASC, updated_at ASC").fetchall()
     # Later rows have higher count/recency, so the final write per raw wins.
     return {r["raw"]: r["corrected"] for r in rows}
+
+
+def applicability_precedents(aircraft_id: int, aircraft_type_id: int | None,
+                             db_path: Path = DB_PATH) -> dict:
+    """What humans decided about each requirement on the *other* tails of the
+    same type: requirement_id -> {"applies": n, "not_applicable": n, ...}.
+
+    This is the fleet's institutional memory for onboarding: if an IA already
+    judged a requirement on two sister ships, the third tail should start from
+    that knowledge instead of a blank 'review'.
+    """
+    if aircraft_type_id is None:
+        return {}
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT t.requirement_id, t.applicability, COUNT(*) AS n "
+            "FROM tail_requirements t "
+            "JOIN aircraft a ON a.id = t.aircraft_id "
+            "WHERE t.decided_by = 'human' AND a.aircraft_type_id = ? "
+            "  AND t.aircraft_id != ? "
+            "GROUP BY t.requirement_id, t.applicability",
+            (aircraft_type_id, aircraft_id)).fetchall()
+    out: dict[int, dict[str, int]] = {}
+    for r in rows:
+        out.setdefault(r["requirement_id"], {})[r["applicability"]] = r["n"]
+    return out
 
 
 def tail_requirement_report(aircraft_id: int,
@@ -531,7 +604,7 @@ def compliance_report(db_path: Path = DB_PATH) -> list[sqlite3.Row]:
             "SELECT r.id AS requirement_id, r.doc_number, r.req_type, "
             "r.description, r.interval, r.source_file AS requirement_source, "
             "c.status, c.confidence, c.compliance_date, c.compliance_hours, "
-            "c.notes, p.source_file AS record_source, p.page_number "
+            "c.notes, c.page_id, p.source_file AS record_source, p.page_number "
             "FROM requirements r "
             "LEFT JOIN compliance c ON c.requirement_id = r.id "
             "LEFT JOIN pages p ON c.page_id = p.id "

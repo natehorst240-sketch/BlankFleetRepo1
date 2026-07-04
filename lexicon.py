@@ -65,19 +65,38 @@ def _sub_cost(a: str, b: str) -> float:
     return 1.0
 
 
-def distance(a: str, b: str) -> float:
-    """Levenshtein distance with cheap substitutions for OCR confusables."""
+def distance(a: str, b: str, conf_a: list[float] | None = None) -> float:
+    """Levenshtein distance with cheap substitutions for OCR confusables.
+
+    ``conf_a`` optionally gives the recognizer's per-character confidence for
+    ``a``: replacing or deleting a character the net was *unsure* about is
+    nearly free, while overriding a confident read costs full price. That is
+    what lets "N1Z3AB at 40% on the Z" reach N123AB while an identical string
+    read confidently stays put.
+    """
     if a == b:
         return 0.0
+
+    def char_conf(i: int) -> float:
+        if conf_a is None or i >= len(conf_a):
+            return 1.0
+        return max(0.0, min(1.0, conf_a[i]))
+
     la, lb = len(a), len(b)
     prev = [float(j) for j in range(lb + 1)]
     for i in range(1, la + 1):
-        cur = [float(i)] + [0.0] * lb
+        conf = char_conf(i - 1)
+        del_cost = max(0.3, conf)
+        cur = [prev[0] + del_cost] + [0.0] * lb
         for j in range(1, lb + 1):
+            sub = _sub_cost(a[i - 1], b[j - 1])
+            if sub > 0:
+                # An uncertain read is easy to override, a confident one hard.
+                sub = min(sub, max(_CONFUSION_COST, conf))
             cur[j] = min(
-                prev[j] + 1.0,                              # delete
-                cur[j - 1] + 1.0,                           # insert
-                prev[j - 1] + _sub_cost(a[i - 1], b[j - 1]) # substitute
+                prev[j] + del_cost,        # delete (drop a low-trust char)
+                cur[j - 1] + 0.9,          # insert (segmentation missed one)
+                prev[j - 1] + sub,         # substitute
             )
         prev = cur
     return prev[lb]
@@ -121,13 +140,19 @@ def build_vocabulary(db_path=database.DB_PATH) -> set[str]:
 
 def snap_token(token: str, vocab: set[str],
                corrections: dict | None = None,
-               max_rel: float = 0.34) -> str:
+               max_rel: float = 0.15,
+               confidences: list[float] | None = None) -> str:
     """Return the best correction for one OCR token, or the token unchanged.
 
     Order of authority: exact correction memory > already-known token >
-    nearest vocabulary word within a length-relative distance budget. Short
-    tokens get essentially no budget (a 2-letter token can look like anything),
-    which keeps this conservative.
+    nearest vocabulary word within a length-relative distance budget.
+
+    The budget (0.15/char) is deliberately only wide enough for *plausible
+    misreads*: confusable substitutions (0/O, 5/S, ...) and characters the
+    recognizer itself flagged as uncertain. A confidently-read, non-confusable
+    character costs full price and will not fit — a confident "N123AX" stays
+    "N123AX" even with N123AB in the fleet, because overriding a clear read is
+    how silent errors get made. Short tokens (<3 chars) are never snapped.
     """
     corrections = corrections or {}
     if token in corrections:
@@ -136,12 +161,12 @@ def snap_token(token: str, vocab: set[str],
     if up in vocab or len(token) < 3:
         return token
 
-    budget = max(_CONFUSION_COST, max_rel * len(token))
+    budget = max(_CONFUSION_COST + 0.01, max_rel * len(token))
     best, best_d = None, budget
     for word in vocab:
         if abs(len(word) - len(token)) > 2:  # cheap pre-filter
             continue
-        d = distance(up, word)
+        d = distance(up, word, conf_a=confidences)
         if d < best_d:
             best, best_d = word, d
     return best if best is not None else token
@@ -166,6 +191,76 @@ def suggest(text: str, db_path=database.DB_PATH) -> tuple[str, list[dict]]:
         return snapped
 
     return _TOKEN.sub(fix, text or ""), changes
+
+
+def unmask(result: dict) -> str:
+    """Rebuild a read's text using the recognizer's true best guesses.
+
+    ``read -minconf`` masks low-confidence characters with '·' in the text
+    view; the per-glyph list still carries the actual guess. The non-space
+    characters of each line align 1:1 with that line's glyph entries, so this
+    swaps every mask back for the model's best guess — a much better starting
+    point for lexicon snapping and correction learning.
+    """
+    lines_out = []
+    glyph_lines = result.get("glyphs") or []
+    for li, line in enumerate(result.get("lines") or []):
+        glyphs = glyph_lines[li] if li < len(glyph_lines) else []
+        chars, gi = [], 0
+        for ch in line:
+            if ch.isspace():
+                chars.append(ch)
+                continue
+            if gi < len(glyphs):
+                chars.append(glyphs[gi].get("char") or ch)
+            else:
+                chars.append(ch)
+            gi += 1
+        lines_out.append("".join(chars))
+    return "\n".join(lines_out)
+
+
+def suggest_result(result: dict, db_path=database.DB_PATH) -> tuple[str, list[dict]]:
+    """Confidence-aware version of :func:`suggest` for a full read result.
+
+    Uses the recognizer's per-glyph confidences so snapping bends the
+    characters the net was unsure of and respects the ones it was sure of.
+    Falls back to plain text snapping when glyph data is missing.
+    """
+    glyph_lines = result.get("glyphs") or []
+    if not glyph_lines:
+        return suggest(result.get("text", ""), db_path)
+
+    vocab = build_vocabulary(db_path)
+    corrections = database.ocr_correction_map(db_path)
+    changes: list[dict] = []
+    out_lines = []
+    for li, line in enumerate(unmask(result).split("\n")):
+        glyphs = glyph_lines[li] if li < len(glyph_lines) else []
+        # Confidence of the k-th non-space character of the line.
+        confs = [float(g.get("confidence", 1.0)) for g in glyphs]
+
+        # Walk tokens, tracking how many non-space chars precede each so the
+        # token's confidence slice lines up with its characters.
+        pos = 0          # index into confs (non-space chars so far)
+        pieces = []
+        last_end = 0
+        for m in _TOKEN.finditer(line):
+            gap = line[last_end:m.start()]
+            pos += sum(1 for c in gap if not c.isspace())
+            token = m.group(0)
+            token_confs = confs[pos:pos + len(token)]
+            snapped = snap_token(token, vocab, corrections,
+                                 confidences=token_confs)
+            if snapped != token:
+                changes.append({"from": token, "to": snapped})
+            pieces.append(gap)
+            pieces.append(snapped)
+            pos += len(token)
+            last_end = m.end()
+        pieces.append(line[last_end:])
+        out_lines.append("".join(pieces))
+    return "\n".join(out_lines), changes
 
 
 def learn(raw_text: str, corrected_text: str,
