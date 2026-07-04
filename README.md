@@ -98,7 +98,31 @@ this app three ways:
   [`handwriting/TRAINING.md`](handwriting/TRAINING.md).
 
 See [`handwriting/README.md`](handwriting/README.md) for build, training, and
-packaging (int8 quantization, embedded model, cross-compile, USB).
+packaging (int8 quantization, embedded model, cross-compile, USB). Three
+engines are available: the embedded MLP glyph classifier, a CNN glyph
+classifier (`train -conv`, better on sloppy strokes), and a CRNN+CTC line
+reader (`seq-train` + `HANDWRITING_SEQMODEL`) that reads connected/cursive
+lines without character segmentation, trained from the line/truth pairs every
+correction automatically banks.
+
+### Intelligence & memory
+
+Every human decision the app asks for is captured and reused — nothing taught
+is thrown away:
+
+- **Domain lexicon** (`lexicon.py`): OCR tokens snap onto what the database
+  knows (fleet tails, hardcard part numbers, doc numbers, logbook shorthand)
+  using confusion-weighted, confidence-aware edit distance; the recognizer's
+  uncertain characters bend, confident ones resist.
+- **Correction memory** (`ocr_corrections`): token fixes made while accepting
+  a transcription are remembered and auto-applied on future scans; the same
+  corrections fine-tune the neural net and feed the CRNN line corpus.
+- **Match QA memory** (`match_feedback`): confirm/reject verdicts from the
+  evidence review pane permanently pin or exclude requirement↔record pairings
+  in gap analysis.
+- **Fleet precedents**: onboarding a new tail consults the human verdicts
+  already made on sister ships of the same type — 'applies' precedents adopt
+  automatically, 'not applicable' precedents are one explicit click.
 
 ### Per-type requirement library & aircraft onboarding
 
