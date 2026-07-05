@@ -173,7 +173,14 @@ func cmdLearn(args []string) error {
 		}
 	}
 
-	if *update != "" {
+	// Fine-tune only when the corpus actually holds labelled glyphs. A first
+	// correction on cursive writing can align zero lines (everything lands in
+	// corpus/lines/ for seq-train instead); that is a normal outcome, not an
+	// error — the caller still gets its JSON and keeps the line samples.
+	if *update != "" && !corpusHasGlyphs(*corpus) {
+		fmt.Fprintln(os.Stderr, "no labelled glyphs in the corpus yet — skipping "+
+			"glyph fine-tune (line samples are saved for seq-train)")
+	} else if *update != "" {
 		if res.Labeled == 0 {
 			fmt.Fprintln(os.Stderr, "nothing newly labelled; fine-tuning on the existing corpus anyway")
 		}
@@ -261,6 +268,32 @@ func fineTuneOnCorpus(m *model.Model, corpusDir string, epochs int, lr float64, 
 		return 0, 0, err
 	}
 	return m.Evaluate(realInputs, realLabels), size, nil
+}
+
+// corpusHasGlyphs reports whether the corpus holds at least one labelled
+// glyph image (any class folder except the reserved "lines" with an image
+// inside), i.e. whether glyph fine-tuning has anything to train on.
+func corpusHasGlyphs(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() || e.Name() == "lines" {
+			continue
+		}
+		files, err := os.ReadDir(filepath.Join(dir, e.Name()))
+		if err != nil {
+			continue
+		}
+		for _, f := range files {
+			switch strings.ToLower(filepath.Ext(f.Name())) {
+			case ".png", ".jpg", ".jpeg", ".bmp", ".gif":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // labelFor maps a corrected character onto the model's alphabet, falling back

@@ -481,14 +481,30 @@ def page_gap_analysis() -> None:
         # Annotate each requirement with applicability for the active aircraft:
         # hardcard-confirmed equipment feeds the matching, and any decision a
         # human stored during onboarding overrides the automatic verdict.
+        # Requirements that live in a DIFFERENT type/tail library are marked
+        # not applicable outright — another model's inspections must never
+        # leak into this tail's report just because their applicability text
+        # is generic.
         reqs = database.fetch_all("requirements")
-        profile = _profile_with_equipment(aircraft) if aircraft else None
-        verdicts = applicability.evaluate_all(reqs, profile)
         if aircraft:
+            profile = _profile_with_equipment(aircraft)
+            in_scope = {r["id"]
+                        for r in database.requirements_for_aircraft(aircraft)}
+            verdicts = {}
+            for req in reqs:
+                if req["id"] in in_scope:
+                    verdicts[req["id"]] = applicability.evaluate(
+                        req["applicability"], profile)
+                else:
+                    verdicts[req["id"]] = (
+                        applicability.NOT_APPLICABLE,
+                        "belongs to another type/tail's requirement library")
             for r in database.tail_requirement_report(aircraft["id"]):
                 verdicts[r["requirement_id"]] = (
                     r["applicability"],
                     f"{r['reason'] or ''} ({r['decided_by']})".strip())
+        else:
+            verdicts = applicability.evaluate_all(reqs, None)
         for row in report:
             status, reason = verdicts.get(row["requirement_id"],
                                           (applicability.REVIEW, ""))
@@ -1412,14 +1428,21 @@ def page_read_handwriting() -> None:
                 st.error(f"Could not learn from correction: {exc}")
             else:
                 lexicon.learn(raw_text, corrected)  # token memory too
-                os.environ["HANDWRITING_MODEL"] = str(adapted_model)
-                st.success(
-                    f"Learned {res.get('labeled', 0)} character(s) from your "
-                    f"correction; model retrained on all "
-                    f"{res.get('corpus_size', 0)} example(s) collected so far "
-                    f"(corpus accuracy "
-                    f"{res.get('corpus_accuracy', 0.0):.0%}). Future reads "
-                    "use the improved model automatically.")
+                if res.get("retrained"):
+                    os.environ["HANDWRITING_MODEL"] = str(adapted_model)
+                    st.success(
+                        f"Learned {res.get('labeled', 0)} character(s) from "
+                        f"your correction; model retrained on all "
+                        f"{res.get('corpus_size', 0)} example(s) collected so "
+                        f"far (corpus accuracy "
+                        f"{res.get('corpus_accuracy', 0.0):.0%}). Future "
+                        "reads use the improved model automatically.")
+                else:
+                    st.success(
+                        f"Saved {res.get('line_samples', 0)} whole-line "
+                        "sample(s) for the cursive reader. No characters "
+                        "aligned cleanly enough for glyph training yet — "
+                        "the model retrains once some do.")
                 if res.get("lines_skipped"):
                     st.info(
                         f"{res['lines_skipped']} line(s) couldn't be matched "

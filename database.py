@@ -24,6 +24,28 @@ DB_PATH = Path(os.environ.get("RECORDS_DB")
 #                       -> the reusable per-type requirement library: build the
 #                          requirements once per model, inherit them on every
 #                          new tail, and keep the per-tail decisions.
+
+# The requirements table definition is shared between SCHEMA (fresh databases)
+# and the legacy-constraint rebuild in _migrate(), so the two can never drift.
+# Deliberately NO inline UNIQUE here: dedup is enforced by the scoped
+# expression index in INDEX_SCHEMA, so the same document can exist in two
+# different type/tail libraries.
+_REQUIREMENTS_TABLE_BODY = """(
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    doc_number    TEXT,                 -- e.g. AD 2021-12-05
+    req_type      TEXT,                 -- AD | ASB | ICA | ICA-337 | ...
+    description   TEXT,
+    interval      TEXT,
+    applicability TEXT,
+    required_action TEXT,
+    source_file   TEXT,
+    aircraft_type_id INTEGER,           -- library scope: which model it belongs to
+    tail_number   TEXT,                 -- tail-specific (e.g. an ICA from a 337)
+    revision      TEXT,                 -- document revision, for supersedence
+    status        TEXT DEFAULT 'active',-- active | superseded | rescinded
+    created_at    TEXT DEFAULT (datetime('now'))
+)"""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -46,21 +68,7 @@ CREATE TABLE IF NOT EXISTS pages (
     FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
 );
 
-CREATE TABLE IF NOT EXISTS requirements (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    doc_number    TEXT,                 -- e.g. AD 2021-12-05
-    req_type      TEXT,                 -- AD | ASB | ICA | ICA-337 | ...
-    description   TEXT,
-    interval      TEXT,
-    applicability TEXT,
-    required_action TEXT,
-    source_file   TEXT,
-    aircraft_type_id INTEGER,           -- library scope: which model it belongs to
-    tail_number   TEXT,                 -- tail-specific (e.g. an ICA from a 337)
-    revision      TEXT,                 -- document revision, for supersedence
-    status        TEXT DEFAULT 'active',-- active | superseded | rescinded
-    created_at    TEXT DEFAULT (datetime('now'))
-);
+CREATE TABLE IF NOT EXISTS requirements """ + _REQUIREMENTS_TABLE_BODY + """;
 
 CREATE TABLE IF NOT EXISTS veryon_tasks (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -231,6 +239,44 @@ def _migrate(conn: sqlite3.Connection) -> None:
                 conn.execute(f"PRAGMA table_info({_check_table(table)})")}
         if column not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+    _rebuild_requirements_if_legacy(conn)
+
+
+def _rebuild_requirements_if_legacy(conn: sqlite3.Connection) -> None:
+    """Rebuild the requirements table if it still carries the original inline
+    UNIQUE(doc_number, req_type, description) constraint.
+
+    That constraint predates type/tail scoping and lives in a SQLite
+    autoindex that DROP INDEX cannot remove — left in place, it silently
+    swallows the same document saved into a second type or tail library. The
+    only fix is the standard table rebuild: copy into a fresh table (same
+    definition as new databases get, ids preserved so child foreign keys stay
+    valid), drop the old one, rename. Runs once; rebuilt tables no longer
+    match the legacy detection.
+    """
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='requirements'"
+    ).fetchone()
+    if not row or "UNIQUE" not in (row["sql"] or "").upper():
+        return
+
+    # PRAGMA foreign_keys is a no-op inside a transaction, so commit first;
+    # with it OFF, dropping the old table can't cascade or complain while the
+    # child tables (compliance, tail_requirements, match_feedback) briefly
+    # point at nothing. Ids are copied verbatim, so they stay consistent.
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = OFF")
+    columns = ("id, doc_number, req_type, description, interval, "
+               "applicability, required_action, source_file, "
+               "aircraft_type_id, tail_number, revision, status, created_at")
+    conn.executescript(f"""
+CREATE TABLE requirements_rebuild {_REQUIREMENTS_TABLE_BODY};
+INSERT INTO requirements_rebuild ({columns})
+    SELECT {columns} FROM requirements;
+DROP TABLE requirements;
+ALTER TABLE requirements_rebuild RENAME TO requirements;
+""")
+    conn.execute("PRAGMA foreign_keys = ON")
 
 
 def init_db(db_path: Path = DB_PATH) -> Path:
