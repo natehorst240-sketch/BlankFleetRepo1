@@ -1070,7 +1070,10 @@ def page_onboard_aircraft() -> None:
                 except Exception as exc:
                     st.error(f"Could not read {f.name}: {exc}")
                     continue
-            if res["tail_number"] and res["tail_number"] != tail:
+            # find_tail_number() returns uppercase; the profile's tail is
+            # user-entered, so compare case-insensitively.
+            if (res["tail_number"]
+                    and res["tail_number"].upper() != tail.strip().upper()):
                 st.warning(f"⚠️ {f.name} appears to be for "
                            f"**{res['tail_number']}**, not {tail} — its rows "
                            "are excluded. Switch the active aircraft to save "
@@ -1429,7 +1432,12 @@ def page_read_handwriting() -> None:
             else:
                 lexicon.learn(raw_text, corrected)  # token memory too
                 if res.get("retrained"):
-                    os.environ["HANDWRITING_MODEL"] = str(adapted_model)
+                    # Same precedence as at page load: an operator's explicit
+                    # HANDWRITING_MODEL keeps winning; we only (re)point the
+                    # env var when it is unset or already ours.
+                    current = os.environ.get("HANDWRITING_MODEL")
+                    if not current or current == str(adapted_model):
+                        os.environ["HANDWRITING_MODEL"] = str(adapted_model)
                     st.success(
                         f"Learned {res.get('labeled', 0)} character(s) from "
                         f"your correction; model retrained on all "

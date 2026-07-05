@@ -133,7 +133,7 @@ def build_vocabulary(db_path=database.DB_PATH) -> set[str]:
         add(r["doc_number"])
     for t in database.fetch_all("veryon_tasks", db_path):
         add(t["task_code"])
-    for raw, corrected in database.ocr_correction_map(db_path).items():
+    for corrected in database.ocr_correction_map(db_path).values():
         add(corrected)
     return vocab
 
@@ -285,7 +285,22 @@ def learn(raw_text: str, corrected_text: str,
         if op != "replace" or (a1 - a0) != (b1 - b0):
             continue  # only unambiguous 1:1 replacements are safe to learn
         for raw, fixed in zip(raw_tokens[a0:a1], fixed_tokens[b0:b1]):
-            if raw != fixed and len(raw) >= 2 and len(fixed) >= 2:
+            if (raw != fixed and len(raw) >= 2 and len(fixed) >= 2
+                    and _plausible_correction(raw, fixed)):
                 database.record_ocr_correction(raw, fixed, db_path)
                 learned += 1
     return learned
+
+
+def _plausible_correction(raw: str, fixed: str) -> bool:
+    """True when raw -> fixed looks like an OCR misread, not a rewrite.
+
+    A reviewer sometimes rewrites a whole phrase with the same token count;
+    difflib then pairs unrelated words, and remembering those pairs would
+    poison future suggestions. A genuine misread stays close under the
+    confusion-weighted distance (swapped confusables and the odd dropped or
+    doubled character), so anything further than ~40% of the token's length
+    is treated as a rewrite and not learned.
+    """
+    budget = max(1.0, 0.4 * max(len(raw), len(fixed)))
+    return distance(raw.upper(), fixed.upper()) <= budget

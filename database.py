@@ -654,6 +654,7 @@ def compliance_report(db_path: Path = DB_PATH) -> list[sqlite3.Row]:
             "FROM requirements r "
             "LEFT JOIN compliance c ON c.requirement_id = r.id "
             "LEFT JOIN pages p ON c.page_id = p.id "
+            "WHERE COALESCE(r.status, 'active') = 'active' "
             "ORDER BY r.id"
         ).fetchall()
 

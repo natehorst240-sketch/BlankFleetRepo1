@@ -114,7 +114,10 @@ def run_matching(db_path=database.DB_PATH, use_llm: bool | None = None) -> dict:
     """
     if use_llm is None:
         use_llm = qwen_client.llm_enabled()
-    requirements = database.fetch_all("requirements", db_path)
+    # Superseded/rescinded requirements are history, not workload: they are
+    # never matched, so they can't resurface in gap reports.
+    requirements = [r for r in database.fetch_all("requirements", db_path)
+                    if (r["status"] or "active") == "active"]
     pages = [p for p in database.fetch_all("pages", db_path)
              if (p["extracted_text"] or "").strip()]
     pages_by_id = {p["id"]: p for p in pages}
@@ -138,12 +141,15 @@ def run_matching(db_path=database.DB_PATH, use_llm: bool | None = None) -> dict:
 
         req_text = " ".join(filter(None, [
             req["doc_number"], req["description"], req["required_action"]]))
-        candidates = prefilter(req_text, pages)
+        # Drop human-rejected pages BEFORE ranking, so a rejection frees its
+        # candidate slot and the next-best page gets evaluated instead of
+        # being pushed out of the top-N.
+        eligible = [p for p in pages
+                    if feedback.get((req["id"], p["id"])) != "rejected"]
+        candidates = prefilter(req_text, eligible)
 
         best = None  # (page_row, result_dict)
         for score, page in candidates:
-            if feedback.get((req["id"], page["id"])) == "rejected":
-                continue  # a human already said this pairing is wrong
             if use_llm:
                 result = confirm_match(dict(req), page["extracted_text"])
             else:

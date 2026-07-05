@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"path/filepath"
 
 	"github.com/natehorst240-sketch/ocrdocumentverify/handwriting/nn"
 )
@@ -301,6 +302,7 @@ func (m *Model) Train(cfg TrainConfig, samples []Sample, onEpoch func(epoch int,
 	for i := range order {
 		order[i] = i
 	}
+	var everTrained bool
 	for epoch := 1; epoch <= cfg.Epochs; epoch++ {
 		rng.Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
 		var epochLoss float64
@@ -323,9 +325,18 @@ func (m *Model) Train(cfg TrainConfig, samples []Sample, onEpoch func(epoch int,
 			if used == 0 {
 				continue
 			}
+			everTrained = true
 			m.step(cfg, g, float64(used))
 			epochLoss += loss / float64(used)
 			batches++
+		}
+		// Skipping is deterministic per sample, so an epoch with zero usable
+		// batches means NO sample can ever train: fail loudly rather than
+		// let the caller save an untouched model as a "fine-tuned" one.
+		if !everTrained {
+			return fmt.Errorf("seqnn: every sample was skipped (text longer "+
+				"than its line can emit under CTC) — nothing was trained "+
+				"across %d sample(s)", len(samples))
 		}
 		if onEpoch != nil && batches > 0 {
 			onEpoch(epoch, epochLoss/float64(batches))
@@ -408,15 +419,28 @@ func (m *Model) Read(pix []float64, w int) (string, []Emission) {
 
 const maxModelBytes = 128 << 20
 
-// Save gob-encodes the model to path.
+// Save gob-encodes the model to path, atomically: the bytes go to a temp
+// file in the same directory first and are renamed into place only after a
+// successful encode+close, so a failed write can never corrupt the model the
+// app is actively reading with.
 func (m *Model) Save(path string) error {
-	f, err := os.Create(path)
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	tmp := f.Name()
 	if err := gob.NewEncoder(f).Encode(m); err != nil {
+		f.Close()
+		os.Remove(tmp)
 		return fmt.Errorf("seqnn: encode: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
 	}
 	return nil
 }

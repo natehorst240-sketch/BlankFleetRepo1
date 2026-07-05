@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/natehorst240-sketch/ocrdocumentverify/handwriting/nn"
 )
@@ -96,14 +97,29 @@ func (m *Model) Write(w io.Writer) error {
 	return nil
 }
 
-// Save gob-encodes the model to path.
+// Save gob-encodes the model to path, atomically: encode to a temp file in
+// the same directory, then rename into place, so a failed write never
+// truncates a model that readers (the app, another learn run) rely on.
 func (m *Model) Save(path string) error {
-	f, err := os.Create(path)
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return m.Write(f)
+	tmp := f.Name()
+	if err := m.Write(f); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // maxModelBytes caps how much a model file can decode into, so a corrupt or

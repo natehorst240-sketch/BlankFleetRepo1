@@ -28,9 +28,11 @@ handwriting learn -image signoff.png -truth "RTS W.SMITH A&P 3712345" \
 `learn` re-segments the image, pairs each segmented glyph with the matching
 character of the corrected text, and files every glyph into `corpus/<char>/`
 automatically. With `-update` it then **fine-tunes** the current model on the
-whole accumulated corpus (gentle learning rate, each glyph augmented with
-distorted copies) and saves the result — so the recognizer measurably improves
-with every correction it is given. The app's *Teach recognizer this correction*
+whole accumulated corpus and saves the result — so the recognizer measurably
+improves with every correction it is given. Fine-tuning uses a gentle learning
+rate and augments each glyph with distorted copies via `-augment` (**default 6
+for `learn`**; pass `-augment 0` to disable — note plain `train` defaults to
+0, so opt in there). The app's *Teach recognizer this correction*
 button is exactly this command; corrections accumulate in
 `uploads/handwriting_corpus/` and reads automatically switch to the fine-tuned
 `adapted.gob` once it exists.
