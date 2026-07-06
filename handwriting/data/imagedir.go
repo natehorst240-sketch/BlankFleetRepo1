@@ -27,10 +27,12 @@ var imageExts = map[string]bool{
 //	  N/   ...
 //
 // This is the format you produce when labelling your own handwritten logs (see
-// `export-glyphs` and TRAINING.md). Every image is run through the same MNIST-
-// style normalisation used at inference, so training and prediction see glyphs
-// the same way. Returns the dataset and the ordered class labels (sorted), so
-// class index i corresponds to labels[i].
+// `export-glyphs`, `learn`, and TRAINING.md). Every image is run through the
+// same MNIST-style normalisation used at inference, so training and prediction
+// see glyphs the same way. Returns the dataset and the ordered class labels
+// (sorted by folder name), so class index i corresponds to labels[i]. Folder
+// names are decoded through LabelForFolder, so "a_lower" trains the class "a"
+// (lowercase folders can't coexist with uppercase ones on Windows/macOS).
 func LoadImageDir(root string) (*Dataset, []string, error) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -38,9 +40,11 @@ func LoadImageDir(root string) (*Dataset, []string, error) {
 	}
 
 	// Collect class directories (sorted for a stable label ordering).
+	// "lines" is reserved: the learn command stores whole-line CRNN training
+	// pairs there (see seq-train), not per-character glyphs.
 	var classes []string
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() && e.Name() != "lines" {
 			classes = append(classes, e.Name())
 		}
 	}
@@ -75,5 +79,9 @@ func LoadImageDir(root string) (*Dataset, []string, error) {
 	if len(ds.Samples) == 0 {
 		return nil, nil, fmt.Errorf("data: no images found under %s", root)
 	}
-	return ds, classes, nil
+	labels := make([]string, len(classes))
+	for i, c := range classes {
+		labels[i] = LabelForFolder(c)
+	}
+	return ds, labels, nil
 }

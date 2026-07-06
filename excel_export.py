@@ -37,12 +37,25 @@ def _safe_tail(tail_number: str) -> str:
 
 def build_gap_report(tail_number: str, out_dir: str | Path,
                      db_path=database.DB_PATH) -> Path:
-    """Write the gap-report workbook and return its path."""
+    """Write the gap-report workbook and return its path.
+
+    When the tail number matches an aircraft profile, only requirements in
+    that tail's library (its type's, its own, and unscoped/global rows) are
+    exported — another model's inspections never appear in this tail's
+    report. An unknown tail exports everything, as before.
+    """
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill
     from openpyxl.utils import get_column_letter
 
     rows = database.compliance_report(db_path)
+    aircraft = database.get_aircraft((tail_number or "").strip(),
+                                     db_path=db_path)
+    if aircraft is not None:
+        in_scope = {r["id"] for r in
+                    database.requirements_for_aircraft(dict(aircraft),
+                                                       db_path=db_path)}
+        rows = [r for r in rows if r["requirement_id"] in in_scope]
 
     wb = Workbook()
     wb.remove(wb.active)  # drop the default empty sheet

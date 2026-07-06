@@ -88,12 +88,64 @@ this app three ways:
 - **Pipeline:** set `HANDWRITING_OCR=1` and `ocr.ocr_image` routes handwriting
   through the Go engine (via `handwriting_ocr.py`), falling back to PaddleOCR on
   any error.
-- **Your own data:** `export-glyphs` + `train -dir` (and `Dockerfile.train`) let
-  you train the model on your real logs before publishing — see
+- **Your own data:** the **Teach recognizer** button turns every human-corrected
+  transcription into labelled training data and fine-tunes the model on the spot
+  (`handwriting learn`), so it keeps getting better at each operator's sloppy
+  sign-offs the more it sees. Training-time augmentation (`-augment`) covers the
+  slant/stretch/pen-weight variation of rushed writing, and the manual
+  `export-glyphs` + `train -dir` flow (and `Dockerfile.train`) still exists for
+  lines that can't be auto-aligned — see
   [`handwriting/TRAINING.md`](handwriting/TRAINING.md).
 
 See [`handwriting/README.md`](handwriting/README.md) for build, training, and
-packaging (int8 quantization, embedded model, cross-compile, USB).
+packaging (int8 quantization, embedded model, cross-compile, USB). Three
+engines are available: the embedded MLP glyph classifier, a CNN glyph
+classifier (`train -conv`, better on sloppy strokes), and a CRNN+CTC line
+reader (`seq-train` + `HANDWRITING_SEQMODEL`) that reads connected/cursive
+lines without character segmentation, trained from the line/truth pairs every
+correction automatically banks.
+
+### Intelligence & memory
+
+Every human decision the app asks for is captured and reused — nothing taught
+is thrown away:
+
+- **Domain lexicon** (`lexicon.py`): OCR tokens snap onto what the database
+  knows (fleet tails, hardcard part numbers, doc numbers, logbook shorthand)
+  using confusion-weighted, confidence-aware edit distance; the recognizer's
+  uncertain characters bend, confident ones resist.
+- **Correction memory** (`ocr_corrections`): token fixes made while accepting
+  a transcription are remembered and auto-applied on future scans; the same
+  corrections fine-tune the neural net and feed the CRNN line corpus.
+- **Match QA memory** (`match_feedback`): confirm/reject verdicts from the
+  evidence review pane permanently pin or exclude requirement↔record pairings
+  in gap analysis.
+- **Fleet precedents**: onboarding a new tail consults the human verdicts
+  already made on sister ships of the same type — 'applies' precedents adopt
+  automatically, 'not applicable' precedents are one explicit click.
+
+### Per-type requirement library & aircraft onboarding
+
+Maintenance requirements are built **once per aircraft type** and reused on
+every tail of that type, so adding a new aircraft is a review, not a rebuild:
+
+- **Type libraries:** scheduled inspections (MM Ch 4/5 uploads) file into a
+  model's library; every tail linked to that type inherits them.
+- **Onboard Aircraft page:** links a tail to its type, then builds the tail's
+  stored requirement list by running applicability (serial ranges, equipment
+  conditions) against the tail's actual configuration. Every verdict —
+  applies / not applicable / review — is stored per tail with its reason, and
+  a human-confirmed decision is never overwritten by an automatic re-run.
+- **Hardcard cross-referencing:** upload the tail's hardcards / equipment
+  list; confirmed items (with part numbers and the source card as reference)
+  are what optional-equipment-conditional inspections match against.
+- **337 ICAs:** upload the tail's Form 337s; the *Instructions for Continued
+  Airworthiness* section is parsed into recurring inspection requirements
+  filed against that specific tail with the 337 as the reference
+  (`form337_parser.py` — deterministic, reviewed before saving).
+
+The schema migrates existing `records.db` files in place (`database.init_db`
+adds the new tables/columns on first run).
 
 ### Architecture note: how much actually needs the LLM?
 

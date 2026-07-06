@@ -6,6 +6,7 @@ Sprint 2: ingestion + OCR for scanned records, AD/ASB/ICA requirement PDFs,
 """
 
 import hashlib
+import os
 import uuid
 from pathlib import Path
 
@@ -15,11 +16,14 @@ import access_control
 import applicability
 import compliance_engine
 import database
+import equipment_parser
 import excel_export
 import field_mapper
+import form337_parser
 import form_detector
 import handwriting_ocr
 import inspection_parser
+import lexicon
 import ocr
 import pdf_parser
 import pdf_writer
@@ -79,7 +83,9 @@ def page_dashboard(db_path: Path) -> None:
     labels = {
         "documents": "Documents", "pages": "Pages",
         "requirements": "Requirements", "veryon_tasks": "Veryon Tasks",
-        "compliance": "Compliance Records",
+        "compliance": "Compliance Records", "aircraft": "Aircraft",
+        "aircraft_types": "Type Libraries", "equipment_items": "Equipment",
+        "tail_requirements": "Tail Decisions",
     }
     cols = st.columns(len(counts))
     for col, (table, count) in zip(cols, counts.items(), strict=True):
@@ -411,6 +417,36 @@ def page_reconstruct() -> None:
                 file_name=out_pdf.name, mime="application/pdf")
 
 
+def _evidence_image(page) -> Path | None:
+    """Locate the on-disk image for a record page, for the QA evidence pane.
+
+    Plain image uploads are their own evidence; PDF uploads were rasterized
+    at OCR time to `<stem>_pageNNN.png` next to the stored PDF. If the
+    rasterized page is missing (e.g. uploads folder was moved), it is
+    re-rendered once from the stored PDF.
+    """
+    if page is None:
+        return None
+    docs = {d["id"]: dict(d) for d in database.fetch_all("documents")}
+    doc = docs.get(page["document_id"])
+    if not doc:
+        return None
+    stored = Path(doc["stored_path"])
+    if stored.suffix.lower() != ".pdf":
+        return stored if stored.exists() else None
+    candidate = stored.parent / f"{stored.stem}_page{page['page_number']:03d}.png"
+    if candidate.exists():
+        return candidate
+    if stored.exists():
+        try:
+            ocr.pdf_to_images(stored, stored.parent)
+        except Exception:
+            return None
+        if candidate.exists():
+            return candidate
+    return None
+
+
 def page_gap_analysis() -> None:
     st.title("📑 Compliance Gap Analysis")
     st.caption("Match records to requirements, compare against Veryon, and "
@@ -442,9 +478,33 @@ def page_gap_analysis() -> None:
         cols[2].metric("Outstanding", summary["outstanding"])
 
         report = [dict(r) for r in database.compliance_report()]
-        # Annotate each requirement with applicability for the active aircraft.
+        # Annotate each requirement with applicability for the active aircraft:
+        # hardcard-confirmed equipment feeds the matching, and any decision a
+        # human stored during onboarding overrides the automatic verdict.
+        # Requirements that live in a DIFFERENT type/tail library are marked
+        # not applicable outright — another model's inspections must never
+        # leak into this tail's report just because their applicability text
+        # is generic.
         reqs = database.fetch_all("requirements")
-        verdicts = applicability.evaluate_all(reqs, aircraft)
+        if aircraft:
+            profile = _profile_with_equipment(aircraft)
+            in_scope = {r["id"]
+                        for r in database.requirements_for_aircraft(aircraft)}
+            verdicts = {}
+            for req in reqs:
+                if req["id"] in in_scope:
+                    verdicts[req["id"]] = applicability.evaluate(
+                        req["applicability"], profile)
+                else:
+                    verdicts[req["id"]] = (
+                        applicability.NOT_APPLICABLE,
+                        "belongs to another type/tail's requirement library")
+            for r in database.tail_requirement_report(aircraft["id"]):
+                verdicts[r["requirement_id"]] = (
+                    r["applicability"],
+                    f"{r['reason'] or ''} ({r['decided_by']})".strip())
+        else:
+            verdicts = applicability.evaluate_all(reqs, None)
         for row in report:
             status, reason = verdicts.get(row["requirement_id"],
                                           (applicability.REVIEW, ""))
@@ -467,6 +527,74 @@ def page_gap_analysis() -> None:
 
         if report:
             st.dataframe(report, use_container_width=True)
+
+    # --- Evidence QA: see the source scan behind each interpretation --------
+    if summary:
+        st.subheader("1b · Evidence QA review")
+        st.caption("Pick a match and judge it against the actual scanned "
+                   "page. Verdicts are remembered: a confirmed match is "
+                   "pinned as complied, a rejected one is never proposed "
+                   "again.")
+        report_rows = [dict(r) for r in database.compliance_report()]
+        evidenced = [r for r in report_rows if r.get("page_id")]
+        if not evidenced:
+            st.info("No requirement is currently matched to a record page — "
+                    "run matching first.")
+        else:
+            feedback = database.match_feedback_map()
+            def _qa_label(r):
+                mark = {"confirmed": "✅", "rejected": "❌"}.get(
+                    feedback.get((r["requirement_id"], r["page_id"])), "•")
+                return (f"{mark} {r['doc_number'] or '(no ref)'} — "
+                        f"{(r['description'] or '')[:60]} "
+                        f"[{r['status']}, {r['confidence'] or 0:.0%}]")
+            pick = st.selectbox("Match to review", evidenced,
+                                format_func=_qa_label, key="qa_pick")
+            page = database.page_row(pick["page_id"])
+            left, right = st.columns([3, 2])
+            with left:
+                img = _evidence_image(page) if page else None
+                if img is not None:
+                    st.image(str(img),
+                             caption=f"{pick['record_source']} — page "
+                                     f"{pick['page_number']}",
+                             use_column_width=True)
+                else:
+                    st.warning("Source image not found on disk; showing the "
+                               "extracted text instead.")
+                if page is not None and st.toggle("Show extracted text",
+                                                  key="qa_text"):
+                    st.code(page["extracted_text"] or "(no text)",
+                            language=None)
+            with right:
+                st.markdown(
+                    f"**Requirement** `{pick['doc_number'] or '—'}` "
+                    f"({pick['req_type'] or '—'})\n\n"
+                    f"{pick['description'] or ''}\n\n"
+                    f"**Interval:** {pick['interval'] or '—'}\n\n"
+                    f"**Interpreted:** {pick['status']} at "
+                    f"{pick['confidence'] or 0:.0%}"
+                    + (f", date {pick['compliance_date']}"
+                       if pick['compliance_date'] else "")
+                    + (f", {pick['compliance_hours']} hrs"
+                       if pick['compliance_hours'] else "")
+                    + (f"\n\n*{pick['notes']}*" if pick['notes'] else ""))
+                verdict = feedback.get(
+                    (pick["requirement_id"], pick["page_id"]))
+                if verdict:
+                    st.caption(f"Current QA verdict: **{verdict}**")
+                b1, b2 = st.columns(2)
+                if b1.button("✅ Confirm match", key="qa_yes"):
+                    database.record_match_feedback(
+                        pick["requirement_id"], pick["page_id"], "confirmed")
+                    st.success("Confirmed — this pairing is pinned as "
+                               "complied on every future matching run.")
+                if b2.button("❌ Reject match", key="qa_no"):
+                    database.record_match_feedback(
+                        pick["requirement_id"], pick["page_id"], "rejected")
+                    st.success("Rejected — this pairing will never be "
+                               "proposed again. Re-run matching to pick the "
+                               "next-best candidate.")
 
     # --- US 4.2: compare against Veryon -------------------------------------
     st.subheader("2 · Compare against Veryon export")
@@ -694,6 +822,19 @@ def page_upload_inspections() -> None:
             "source_page": st.column_config.NumberColumn("Pg", disabled=True),
         })
 
+    # File the inspections into a model's requirement library so every tail of
+    # that type (current and future) inherits them during onboarding.
+    types = [dict(t) for t in database.fetch_all("aircraft_types")]
+    type_names = {t["id"]: f"{t.get('manufacturer') or ''} {t['model']}".strip()
+                  for t in types}
+    type_choice = st.selectbox(
+        "Save into type library",
+        ["(no type — applies to all aircraft)"] + list(type_names.values()),
+        help="Pick the model these manual chapters belong to. Type libraries "
+             "are created on the Onboard Aircraft page.")
+    type_id = next((tid for tid, name in type_names.items()
+                    if name == type_choice), None)
+
     if st.button("Save inspections", type="primary"):
         records = list(edited) if isinstance(edited, list) else \
             edited.to_dict("records")
@@ -711,7 +852,8 @@ def page_upload_inspections() -> None:
                           if r.get("interval") else None),
                 applicability=(str(r.get("applicability")).strip()
                                if r.get("applicability") else None),
-                source_file=r.get("source_file") or "inspections")
+                source_file=r.get("source_file") or "inspections",
+                aircraft_type_id=type_id)
             added += 1 if new_id else 0
             skipped += 0 if new_id else 1
         st.success(f"Saved {added} inspection(s); {skipped} duplicate(s) "
@@ -762,9 +904,345 @@ def page_aircraft_profile() -> None:
                 notes.strip() or None)
             st.success(f"Saved configuration for {tail.strip()}.")
 
-    st.info("Next step (in design): use this profile to flag each manual "
-            "inspection as Applies / Not applicable / Review before gap "
-            "analysis, so you only chase inspections relevant to this tail.")
+    st.info("Next: open **Onboard Aircraft** to link this tail to its type's "
+            "requirement library, confirm installed equipment from hardcards, "
+            "pull ICA inspections out of its 337s, and build the per-tail "
+            "requirement list.")
+
+
+def _profile_with_equipment(aircraft: dict) -> dict:
+    """The aircraft profile with hardcard-confirmed equipment merged into the
+    free-text fields that applicability matching reads, so equipment-conditional
+    inspections cross-reference what is actually installed on the tail."""
+    rows = database.equipment_for(aircraft["id"])
+    if not rows:
+        return aircraft
+    merged = dict(aircraft)
+    names = [r["name"] for r in rows if r["name"]]
+    parts = [r["part_number"] for r in rows if r["part_number"]]
+    merged["optional_equipment"] = "\n".join(
+        filter(None, [merged.get("optional_equipment") or "", *names]))
+    merged["installed_parts"] = "\n".join(
+        filter(None, [merged.get("installed_parts") or "", *parts]))
+    return merged
+
+
+def _editor_records(edited) -> list[dict]:
+    """Normalize st.data_editor output (list or DataFrame) to row dicts."""
+    return list(edited) if isinstance(edited, list) else edited.to_dict("records")
+
+
+def page_onboard_aircraft() -> None:
+    st.title("🛫 Onboard Aircraft")
+    st.caption("Inherit the type's requirement library, cross-reference "
+               "equipment-conditional inspections against uploaded hardcards, "
+               "derive ICA inspections from 337s, and store the per-tail "
+               "decisions — so each new tail is a review, not a rebuild.")
+
+    fleet = [dict(a) for a in database.fetch_all("aircraft")]
+    if not fleet:
+        st.warning("No aircraft yet — create the tail on the "
+                   "**Aircraft Profile** page first.")
+        return
+    tail = st.selectbox("Aircraft", [a["tail_number"] for a in fleet])
+    aircraft = next(a for a in fleet if a["tail_number"] == tail)
+
+    # --- 1 · Type library link ----------------------------------------------
+    st.subheader("1 · Type library")
+    types = {t["id"]: dict(t) for t in database.fetch_all("aircraft_types")}
+    linked = types.get(aircraft.get("aircraft_type_id"))
+    if linked:
+        st.success(f"Linked to type library: "
+                   f"**{linked.get('manufacturer') or ''} {linked['model']}**"
+                   .strip())
+    else:
+        st.caption("Link this tail to its model so it inherits every "
+                   "requirement already built for that type.")
+    c1, c2 = st.columns(2)
+    manufacturer = c1.text_input(
+        "Manufacturer", value=(linked or {}).get("manufacturer") or "",
+        key=f"ob_mfr_{tail}")
+    model = c2.text_input(
+        "Model", value=(linked or {}).get("model") or aircraft.get("model") or "",
+        key=f"ob_model_{tail}")
+    if st.button("Link to type library") and model.strip():
+        type_id = database.get_or_create_aircraft_type(
+            model.strip(), manufacturer.strip() or None)
+        database.save_aircraft(
+            aircraft["tail_number"], aircraft.get("serial_number"),
+            aircraft.get("model") or model.strip(),
+            aircraft.get("optional_equipment"), aircraft.get("installed_parts"),
+            aircraft.get("notes"), aircraft_type_id=type_id)
+        aircraft["aircraft_type_id"] = type_id
+        st.success(f"{tail} linked — requirements saved for this type now "
+                   "flow to every tail of it.")
+
+    # --- 2 · Hardcards -> installed equipment --------------------------------
+    st.subheader("2 · Installed equipment (from hardcards)")
+    st.caption("Upload the tail's hardcards / equipment list. Confirmed items "
+               "are what optional-equipment-conditional inspections "
+               "cross-reference during applicability.")
+    existing_eq = [dict(r) for r in database.equipment_for(aircraft["id"])]
+    if existing_eq:
+        st.dataframe(
+            [{"name": r["name"], "part number": r["part_number"],
+              "source": r["source_file"] or r["source"]} for r in existing_eq],
+            use_container_width=True, hide_index=True)
+        rm = st.multiselect(
+            "Remove mis-read items",
+            options=[r["id"] for r in existing_eq],
+            format_func=lambda i: next(
+                f"{r['name'] or ''} {r['part_number'] or ''}".strip()
+                for r in existing_eq if r["id"] == i),
+            key=f"ob_rm_{tail}")
+        if rm and st.button("Remove selected"):
+            for item_id in rm:
+                database.delete_equipment_item(item_id)
+            st.rerun()
+
+    cards = st.file_uploader("Upload hardcard scan(s)",
+                             type=["pdf", "jpg", "jpeg", "png"],
+                             accept_multiple_files=True, key=f"ob_hc_{tail}")
+    if cards and st.button("Read hardcards"):
+        candidates = []
+        for f in cards:
+            saved = save_upload(f, subdir="hardcards")
+            with st.spinner(f"OCR-ing {f.name}…"):
+                try:
+                    _, parts = equipment_parser.ocr_equipment_list(
+                        saved, UPLOADS_DIR / "hardcards")
+                except Exception as exc:
+                    st.error(f"Could not read {f.name}: {exc}")
+                    parts = []
+            candidates += [{"name": "", "part_number": p, "source_file": f.name}
+                           for p in parts]
+        st.session_state[f"ob_eq_{tail}"] = candidates
+        if not candidates:
+            st.warning("No part-number candidates found — add rows by hand "
+                       "below.")
+
+    eq_rows = st.session_state.get(f"ob_eq_{tail}")
+    if eq_rows is not None:
+        st.caption("Review the candidates (OCR of scanned cards is "
+                   "best-effort): name the items, fix part numbers, delete "
+                   "noise rows.")
+        edited = st.data_editor(
+            eq_rows, num_rows="dynamic", use_container_width=True,
+            key=f"ob_eq_edit_{tail}",
+            column_config={
+                "name": st.column_config.TextColumn("Equipment / kit name"),
+                "part_number": st.column_config.TextColumn("Part number"),
+                "source_file": st.column_config.TextColumn(
+                    "Source", disabled=True),
+            })
+        if st.button("Save installed equipment", type="primary"):
+            rows = _editor_records(edited)
+            by_src: dict = {}
+            for r in rows:
+                by_src.setdefault(r.get("source_file") or "manual", []).append(r)
+            added = sum(
+                database.save_equipment_items(
+                    aircraft["id"], items,
+                    source="hardcard" if src != "manual" else "manual",
+                    source_file=None if src == "manual" else src)
+                for src, items in by_src.items())
+            st.success(f"Saved {added} new equipment item(s) for {tail}.")
+            st.session_state.pop(f"ob_eq_{tail}", None)
+            st.rerun()
+
+    # --- 3 · 337s -> tail-specific ICA inspections ---------------------------
+    st.subheader("3 · Inspections from this tail's 337s (ICA)")
+    st.caption("Alterations bring their own recurring inspections under "
+               "Instructions for Continued Airworthiness. Upload the tail's "
+               "337s; the ICA section is parsed into requirements filed "
+               "against this tail with the 337 as the reference.")
+    forms = st.file_uploader("Upload Form 337(s)",
+                             type=["pdf", "jpg", "jpeg", "png"],
+                             accept_multiple_files=True, key=f"ob_337_{tail}")
+    if forms and st.button("Extract ICA inspections"):
+        found = []
+        for f in forms:
+            saved = save_upload(f, subdir="form337")
+            with st.spinner(f"Reading {f.name}…"):
+                try:
+                    res = form337_parser.parse_337_file(
+                        saved, UPLOADS_DIR / "form337")
+                except Exception as exc:
+                    st.error(f"Could not read {f.name}: {exc}")
+                    continue
+            # find_tail_number() returns uppercase; the profile's tail is
+            # user-entered, so compare case-insensitively.
+            if (res["tail_number"]
+                    and res["tail_number"].upper() != tail.strip().upper()):
+                st.warning(f"⚠️ {f.name} appears to be for "
+                           f"**{res['tail_number']}**, not {tail} — its rows "
+                           "are excluded. Switch the active aircraft to save "
+                           "them.")
+                continue
+            if not res["ica_found"]:
+                st.info(f"{f.name}: no ICA section found — if the alteration "
+                        "has ICAs on a continuation sheet, upload that too.")
+            found += res["inspections"]
+        st.session_state[f"ob_ica_{tail}"] = found
+
+    ica_rows = st.session_state.get(f"ob_ica_{tail}")
+    if ica_rows is not None:
+        if not ica_rows:
+            st.info("No ICA inspection statements extracted yet.")
+        else:
+            st.caption("Review before saving — wording is captured verbatim "
+                       "from the 337.")
+            edited = st.data_editor(
+                ica_rows, num_rows="dynamic", use_container_width=True,
+                key=f"ob_ica_edit_{tail}",
+                column_config={
+                    "description": st.column_config.TextColumn(
+                        "Inspection", width="large"),
+                    "interval": st.column_config.TextColumn("Interval"),
+                    "doc_number": st.column_config.TextColumn("Reference"),
+                    "req_type": st.column_config.TextColumn(
+                        "Type", disabled=True),
+                    "source_file": st.column_config.TextColumn(
+                        "Source", disabled=True),
+                })
+            if st.button("Save ICA inspections", type="primary"):
+                added = 0
+                for r in _editor_records(edited):
+                    desc = str(r.get("description") or "").strip()
+                    if not desc:
+                        continue
+                    req_id = database.add_requirement(
+                        doc_number=r.get("doc_number") or f"337 {tail}",
+                        req_type="ICA-337", description=desc,
+                        interval=(str(r.get("interval")).strip()
+                                  if r.get("interval") else None),
+                        applicability=f"tail {tail} only",
+                        source_file=r.get("source_file"),
+                        tail_number=tail)
+                    if req_id:
+                        added += 1
+                        # An ICA from this tail's own 337 applies by definition.
+                        database.set_tail_requirement(
+                            aircraft["id"], req_id, applicability.APPLIES,
+                            "ICA from this tail's 337", decided_by="auto")
+                st.success(f"Saved {added} ICA inspection(s) for {tail}; "
+                           "duplicates skipped.")
+                st.session_state.pop(f"ob_ica_{tail}", None)
+
+    # --- 4 · Build / refresh the per-tail requirement list -------------------
+    st.subheader("4 · Build the requirement list")
+    st.caption("Pulls the type library + this tail's own requirements, runs "
+               "applicability against serial number and confirmed equipment, "
+               "and stores every decision. Re-running never overwrites a "
+               "decision a human has made.")
+    if st.button("Build / refresh requirement list", type="primary"):
+        reqs = database.requirements_for_aircraft(aircraft)
+        profile = _profile_with_equipment(aircraft)
+        verdicts = applicability.evaluate_all(reqs, profile)
+        # Fleet memory: what humans decided about these same requirements on
+        # sister ships of this type.
+        precedents = database.applicability_precedents(
+            aircraft["id"], aircraft.get("aircraft_type_id"))
+        adopted = 0
+        for req in reqs:
+            if req["tail_number"] == tail:
+                status, reason = (applicability.APPLIES,
+                                  "tail-specific requirement")
+            else:
+                status, reason = verdicts[req["id"]]
+            prec = precedents.get(req["id"], {})
+            if status == applicability.REVIEW and len(prec) == 1:
+                # Unanimous human precedent on sister ships. Adopting
+                # "applies" automatically is safe (worst case: an extra
+                # inspection); "not applicable" only ever becomes a
+                # suggestion — dropping a required inspection stays a human
+                # call (see the adopt button below).
+                verdict, n = next(iter(prec.items()))
+                if verdict == applicability.APPLIES:
+                    status = applicability.APPLIES
+                    reason = f"precedent: applies on {n} sister ship(s)"
+                    adopted += 1
+                elif verdict == applicability.NOT_APPLICABLE:
+                    reason = (f"precedent: not applicable on {n} sister "
+                              "ship(s) — confirm below")
+            database.set_tail_requirement(
+                aircraft["id"], req["id"], status, reason, decided_by="auto")
+        msg = f"Evaluated {len(reqs)} requirement(s) for {tail}."
+        if adopted:
+            msg += f" Adopted {adopted} 'applies' precedent(s) from the fleet."
+        st.success(msg)
+
+    # NA precedents are only ever suggestions; adopting them is an explicit,
+    # attributable human action.
+    na_precedents = [
+        r for r in database.tail_requirement_report(aircraft["id"])
+        if r["applicability"] == applicability.REVIEW
+        and "precedent: not applicable" in (r["reason"] or "")]
+    if na_precedents:
+        st.warning(f"{len(na_precedents)} requirement(s) were marked **not "
+                   "applicable** by a reviewer on sister ships of this type.")
+        if st.button("Adopt those not-applicable verdicts (recorded as your "
+                     "decision)"):
+            for r in na_precedents:
+                database.set_tail_requirement(
+                    aircraft["id"], r["requirement_id"],
+                    applicability.NOT_APPLICABLE,
+                    "adopted sister-ship precedent", decided_by="human")
+            st.success(f"Adopted {len(na_precedents)} precedent verdict(s).")
+            st.rerun()
+
+    # --- 5 · Review the stored list ------------------------------------------
+    report = [dict(r) for r in database.tail_requirement_report(aircraft["id"])]
+    if not report:
+        st.caption("No stored requirement list yet — build it above.")
+        return
+    counts = {"applies": 0, "review": 0, "not_applicable": 0}
+    for row in report:
+        counts[row["applicability"]] = counts.get(row["applicability"], 0) + 1
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Applies", counts.get("applies", 0))
+    m2.metric("Review", counts.get("review", 0))
+    m3.metric("Not applicable", counts.get("not_applicable", 0))
+
+    st.subheader("5 · Review & confirm")
+    st.caption("Change any verdict and save — your decision is recorded as "
+               "human-confirmed and survives automatic re-runs. Work the "
+               "*review* pile down to zero and the tail is onboarded.")
+    view = [{
+        "requirement_id": r["requirement_id"],
+        "reference": r["doc_number"], "type": r["req_type"],
+        "description": r["description"], "interval": r["interval"],
+        "condition": r["applicability_text"],
+        "verdict": r["applicability"], "reason": r["reason"],
+        "decided by": r["decided_by"],
+    } for r in report]
+    edited = st.data_editor(
+        view, use_container_width=True, hide_index=True,
+        key=f"ob_review_{tail}",
+        disabled=["requirement_id", "reference", "type", "description",
+                  "interval", "condition", "reason", "decided by"],
+        column_config={
+            "requirement_id": None,  # hidden, used to write decisions back
+            "description": st.column_config.TextColumn(
+                "Description", width="large"),
+            "verdict": st.column_config.SelectboxColumn(
+                "Verdict", options=[applicability.APPLIES,
+                                    applicability.REVIEW,
+                                    applicability.NOT_APPLICABLE]),
+        })
+    if st.button("Save my verdicts"):
+        original = {r["requirement_id"]: r["applicability"] for r in report}
+        changed = 0
+        for r in _editor_records(edited):
+            rid = r.get("requirement_id")
+            if rid in original and r.get("verdict") != original[rid]:
+                database.set_tail_requirement(
+                    aircraft["id"], rid, r["verdict"],
+                    "confirmed by reviewer", decided_by="human")
+                changed += 1
+        st.success(f"Recorded {changed} human decision(s).")
+        if changed:
+            st.rerun()
 
 
 def _confidence_overlay(image_path: Path, result: dict, threshold: float):
@@ -837,6 +1315,17 @@ def page_read_handwriting() -> None:
         return
     st.success(message)
 
+    # Where corrections accumulate as labelled glyphs, and the model that gets
+    # fine-tuned on them. Once a personalized model exists, reads use it (an
+    # explicit HANDWRITING_MODEL set by the operator still wins).
+    corpus_dir = UPLOADS_DIR / "handwriting_corpus"
+    adapted_model = corpus_dir / "adapted.gob"
+    if adapted_model.is_file() and not os.environ.get("HANDWRITING_MODEL"):
+        os.environ["HANDWRITING_MODEL"] = str(adapted_model)
+    if os.environ.get("HANDWRITING_MODEL") == str(adapted_model):
+        st.caption("🧠 Reading with the personalized model learned from your "
+                   "corrections. It keeps improving each time you teach it.")
+
     c1, c2 = st.columns(2)
     multiline = c1.checkbox(
         "Multi-line page", value=True,
@@ -894,25 +1383,84 @@ def page_read_handwriting() -> None:
         st.subheader("Items to decipher")
         st.dataframe(flagged, use_container_width=True, hide_index=True)
 
-    # Human correction: pre-fill with best-guess text (not the '·' version) so
-    # the reviewer only has to fix the flagged spots, then accept.
+    # Second brain: snap tokens onto what the database already knows (fleet
+    # tails, hardcard part numbers, doc numbers, remembered fixes) so the
+    # reviewer starts from the smartest available guess, not the raw read.
+    # Per-glyph confidences steer the snapping: characters the net doubted
+    # bend easily, characters it was sure of resist.
+    raw_text = lexicon.unmask(result) or result.get("text", "")
+    smart_text, smart_changes = lexicon.suggest_result(result)
+    if smart_changes:
+        st.info("🧩 Recognized from memory: " + " · ".join(
+            f"`{c['from']}` → `{c['to']}`" for c in smart_changes[:12]) +
+            (" …" if len(smart_changes) > 12 else "") +
+            " — applied below; edit anything that's wrong.")
+
+    # Human correction: pre-fill with the lexicon-corrected best guess (not
+    # the '·' version) so the reviewer only has to fix what's actually wrong.
     st.subheader("Correct & accept")
     corrected = st.text_area(
         "Edit the transcription, fixing any flagged characters:",
-        value=result.get("text", ""), height=160,
+        value=smart_text, height=160,
         key=f"hw_corrected_{file_key}")
 
-    a1, a2 = st.columns(2)
+    a1, a2, a3 = st.columns(3)
     if a1.button("✅ Accept transcription", type="primary"):
         out_path = OUTPUT_DIR / "handwriting" / (Path(uploaded.name).stem + ".txt")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(corrected, encoding="utf-8")
-        st.success(f"Saved reviewed transcription to `{out_path}`.")
+        # Token-level memory: whatever the human fixed relative to the raw
+        # read is remembered and auto-suggested on every future scan.
+        learned = lexicon.learn(raw_text, corrected)
+        st.success(f"Saved reviewed transcription to `{out_path}`."
+                   + (f" Remembered {learned} correction(s)." if learned else ""))
         st.download_button("Download .txt", corrected,
                            file_name=out_path.name, mime="text/plain")
 
+    # One click turns the verified text into labelled glyphs and fine-tunes the
+    # model on every correction made so far — the recognizer learns this
+    # operator's hand a little more with each sign-off it gets wrong.
+    if a2.button("🧠 Teach recognizer this correction"):
+        corpus_dir.mkdir(parents=True, exist_ok=True)
+        with st.spinner("Learning from your correction…"):
+            try:
+                res = handwriting_ocr.learn_from_correction(
+                    str(path), corrected, str(corpus_dir),
+                    multiline=multiline, model_out=str(adapted_model))
+            except handwriting_ocr.HandwritingOCRError as exc:
+                st.error(f"Could not learn from correction: {exc}")
+            else:
+                lexicon.learn(raw_text, corrected)  # token memory too
+                if res.get("retrained"):
+                    # Same precedence as at page load: an operator's explicit
+                    # HANDWRITING_MODEL keeps winning; we only (re)point the
+                    # env var when it is unset or already ours.
+                    current = os.environ.get("HANDWRITING_MODEL")
+                    if not current or current == str(adapted_model):
+                        os.environ["HANDWRITING_MODEL"] = str(adapted_model)
+                    st.success(
+                        f"Learned {res.get('labeled', 0)} character(s) from "
+                        f"your correction; model retrained on all "
+                        f"{res.get('corpus_size', 0)} example(s) collected so "
+                        f"far (corpus accuracy "
+                        f"{res.get('corpus_accuracy', 0.0):.0%}). Future "
+                        "reads use the improved model automatically.")
+                else:
+                    st.success(
+                        f"Saved {res.get('line_samples', 0)} whole-line "
+                        "sample(s) for the cursive reader. No characters "
+                        "aligned cleanly enough for glyph training yet — "
+                        "the model retrains once some do.")
+                if res.get("lines_skipped"):
+                    st.info(
+                        f"{res['lines_skipped']} line(s) couldn't be matched "
+                        "character-for-character against your text (sloppy "
+                        "strokes sometimes merge or split under segmentation) "
+                        "and were skipped rather than guessed. Use *Save "
+                        "flagged glyphs* below to label those by hand.")
+
     # Capture the uncertain glyphs so corrections become training data.
-    if flagged and a2.button("📁 Save flagged glyphs for retraining"):
+    if flagged and a3.button("📁 Save flagged glyphs for retraining"):
         review_dir = UPLOADS_DIR / "handwriting_review" / Path(uploaded.name).stem
         try:
             n = handwriting_ocr.export_uncertain_glyphs(
@@ -930,6 +1478,7 @@ def page_read_handwriting() -> None:
 PAGES = {
     "Dashboard": page_dashboard,
     "Aircraft Profile": page_aircraft_profile,
+    "Onboard Aircraft": page_onboard_aircraft,
     "Read Handwritten Log": page_read_handwriting,
     "Upload Records": page_upload_records,
     "Upload Requirements": page_upload_requirements,

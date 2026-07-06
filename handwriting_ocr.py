@@ -44,6 +44,9 @@ def _env_int(name: str, default: int) -> int:
 
 
 _DEFAULT_TIMEOUT = _env_int("HANDWRITING_TIMEOUT", 60)
+# Fine-tuning re-trains on the whole accumulated correction corpus, so give it
+# more room than a read (still bounded — a hung trainer must not wedge the app).
+_TRAIN_TIMEOUT = _env_int("HANDWRITING_TRAIN_TIMEOUT", 600)
 
 
 class HandwritingOCRError(RuntimeError):
@@ -112,6 +115,12 @@ def _run_read(image_path: str, multiline: bool, min_conf: float) -> dict:
     model = os.environ.get(_ENV_MODEL)
     if model:
         cmd += ["-model", model]
+    # A trained CRNN line model (see `handwriting seq-train`) reads each line
+    # whole — the path for connected/cursive writing that per-character
+    # segmentation can't split.
+    seq_model = os.environ.get("HANDWRITING_SEQMODEL")
+    if seq_model:
+        cmd += ["-seqmodel", seq_model]
 
     try:
         proc = subprocess.run(
@@ -221,6 +230,65 @@ def export_uncertain_glyphs(image_path: str, out_dir: str,
         if token.isdigit():
             return int(token)
     return 0
+
+
+def learn_from_correction(image_path: str, truth: str, corpus_dir: str,
+                          multiline: bool = True,
+                          model_out: str | None = None,
+                          epochs: int = 8, lr: float = 0.01,
+                          augment: int = 6) -> dict:
+    """Teach the recognizer from a human-corrected transcription.
+
+    This is the other half of the review loop, fully automated: the Go binary
+    re-segments ``image_path``, pairs each segmented glyph with the matching
+    character of ``truth`` (the text the human verified), and files every glyph
+    into ``corpus_dir`` as labelled training data — no manual sorting. When
+    ``model_out`` is given it then fine-tunes the model on the *whole*
+    accumulated corpus and saves it there, so the recognizer literally gets
+    better every time someone corrects a sloppy sign-off.
+
+    Lines whose glyph count doesn't match the corrected text are skipped, not
+    guessed at (see ``lines_skipped`` in the result); mislabelled training data
+    would make the model worse. Returns the recognizer's JSON summary:
+    ``{"labeled", "lines_aligned", "lines_skipped", "chars_unmapped",
+    "retrained", "corpus_size", "corpus_accuracy", "model_out"}``.
+    """
+    binary = _binary_path()
+    if not binary:
+        raise HandwritingOCRError("Go handwriting binary not found")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # The corrected text goes via a file so newlines and shell-hostile
+        # characters survive verbatim on every platform.
+        truth_file = os.path.join(tmp, "truth.txt")
+        Path(truth_file).write_text(truth, encoding="utf-8")
+
+        cmd = [binary, "learn", "-json", "-image", str(image_path),
+               "-truth-file", truth_file, "-corpus", str(corpus_dir),
+               "-epochs", str(epochs), "-lr", str(lr),
+               "-augment", str(augment)]
+        if multiline:
+            cmd.append("-multiline")
+        if model_out:
+            cmd += ["-update", str(model_out)]
+        model = os.environ.get(_ENV_MODEL)
+        if model:
+            cmd += ["-model", model]
+
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=_TRAIN_TIMEOUT)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise HandwritingOCRError(f"learn failed to run: {exc}") from exc
+
+    if proc.returncode != 0:
+        raise HandwritingOCRError(
+            f"learn error: {proc.stderr.strip() or 'unknown error'}")
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise HandwritingOCRError(
+            f"learn returned invalid JSON: {proc.stdout[:200]}") from exc
 
 
 if __name__ == "__main__":
